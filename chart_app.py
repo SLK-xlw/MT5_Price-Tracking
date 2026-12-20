@@ -15,8 +15,8 @@ from datetime import datetime, timezone, timedelta
 
 import numpy as np
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate
-from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen
+from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate, QPointF
+from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QListWidget, QPushButton, QMdiArea, QMdiSubWindow, QDockWidget, QToolBar,
@@ -651,6 +651,70 @@ class ActivityCurveItem(pg.GraphicsObject):
             p.drawPath(path)
 
 
+class PositionArrowItem(pg.GraphicsObject):
+    """持仓箭头：从入场价指向本持仓的 SL / TP 价位（固定在视图右侧比例 x 处）。"""
+
+    X_FRAC = 0.995
+
+    def __init__(self, entry, sl, tp, color):
+        super().__init__()
+        self.entry = float(entry)
+        self.sl = float(sl or 0.0)
+        self.tp = float(tp or 0.0)
+        self.color = QColor(color)
+        self._rect = QRectF()
+        self.setZValue(1.0)
+
+    def update_geom(self):
+        vb = self.getViewBox()
+        if vb is None:
+            return
+        xr, yr = vb.viewRange()
+        w = xr[1] - xr[0]
+        h = yr[1] - yr[0]
+        if w <= 0 or h <= 0:
+            return
+        ys = [self.entry]
+        if self.sl > 0:
+            ys.append(self.sl)
+        if self.tp > 0:
+            ys.append(self.tp)
+        x = xr[0] + w * self.X_FRAC
+        dx = max(w * 0.006, 1e-9)
+        pad = max(h * 0.03, 1e-9)
+        self.prepareGeometryChange()
+        self._rect = QRectF(x - dx, min(ys) - pad, 2 * dx, (max(ys) - min(ys)) + 2 * pad)
+        self.update()
+
+    def boundingRect(self):
+        return self._rect
+
+    def paint(self, p, *args):
+        vb = self.getViewBox()
+        if vb is None:
+            return
+        xr, yr = vb.viewRange()
+        w = xr[1] - xr[0]
+        h = yr[1] - yr[0]
+        if w <= 0 or h <= 0:
+            return
+        x = xr[0] + w * self.X_FRAC
+        head_h = h * 0.012
+        head_w = w * 0.003
+        p.setPen(pg.mkPen(self.color, width=1.6))
+        p.setBrush(pg.mkBrush(self.color))
+        for target in (self.sl, self.tp):
+            if target <= 0:
+                continue
+            p.drawLine(QPointF(x, self.entry), QPointF(x, target))
+            s = 1.0 if target > self.entry else -1.0
+            p.drawPolygon(QPolygonF([
+                QPointF(x, target),
+                QPointF(x - head_w, target - s * head_h),
+                QPointF(x + head_w, target - s * head_h),
+            ]))
+
+
 class ChartWindow(QMdiSubWindow):
     """单个品种的纯价格路径子窗口（缩放/平移由 pyqtgraph 内置）。"""
 
@@ -749,11 +813,13 @@ class ChartWindow(QMdiSubWindow):
         self.setWidget(container)
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_range_changed)
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_density_range_changed)
+        self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_arrow_range_changed)
 
         self.trader = Trader(symbol=symbol)
         si = self.manager.symbol_info(symbol)
         self.contract_size = si.trade_contract_size if si else 1.0
         self.entry_lines = []
+        self.arrow_items = []
         self.deal_items = []
         self.separator_lines = []
         self.alert_lines = []
@@ -952,6 +1018,13 @@ class ChartWindow(QMdiSubWindow):
             self._density_pending = True
             QTimer.singleShot(0, self._flush_density)
 
+    def _on_arrow_range_changed(self, *args):
+        for ar in getattr(self, "arrow_items", ()):
+            try:
+                ar.update_geom()
+            except Exception:
+                pass
+
     def _flush_density(self):
         self._density_pending = False
         try:
@@ -1061,9 +1134,12 @@ class ChartWindow(QMdiSubWindow):
 
     def refresh_positions(self):
         """以 MT5 实际持仓/挂单为准重绘（SL/TP 通过拖动线上标签设置）。"""
+        if getattr(self.plot.scene(), "dragItem", None) is not None:
+            return   # 正在拖动标签（SL/TP/挂单）：不重建，避免销毁被拖动的项导致崩溃
         for line in self.entry_lines:
             self.plot.removeItem(line)
         self.entry_lines.clear()
+        self.arrow_items.clear()
         show_long = self.long_only.isChecked()
         show_short = self.short_only.isChecked()
         try:
@@ -1105,6 +1181,13 @@ class ChartWindow(QMdiSubWindow):
                                             anchors=[(1, 0.5), (1, 0.5)])
                 self.plot.addItem(line)
                 self.entry_lines.append(line)
+                # 指向箭头：入场价 → 本单的 SL / TP（多单时区分归属）
+                if p.sl > 0 or p.tp > 0:
+                    ar = PositionArrowItem(entry, p.sl, p.tp, color)
+                    self.plot.addItem(ar, ignoreBounds=True)
+                    ar.update_geom()
+                    self.entry_lines.append(ar)
+                    self.arrow_items.append(ar)
                 # SL 按钮（未设置才显示，挂在入场线上，拖动设置）
                 if p.sl <= 0:
                     SLTPButton(line, prefix="SL",
@@ -1385,6 +1468,7 @@ class ReplayChartWindow(QMdiSubWindow):
         self.plot.setContextMenuPolicy(Qt.CustomContextMenu)
         self.plot.customContextMenuRequested.connect(self._show_context_menu)
         self.pos_lines = []
+        self.arrow_items = []
         self._marker_signature = None
         self._density_bars = None
         self._density_centers = None
@@ -1395,6 +1479,7 @@ class ReplayChartWindow(QMdiSubWindow):
         self._act_curve = None
         self._act_pt_bucket = None
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_density_range_changed)
+        self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_arrow_range_changed)
         self.refresh()
 
     def _on_mouse_moved(self, evt):
@@ -1435,6 +1520,13 @@ class ReplayChartWindow(QMdiSubWindow):
         if not getattr(self, "_density_pending", False):
             self._density_pending = True
             QTimer.singleShot(0, self._flush_density)
+
+    def _on_arrow_range_changed(self, *args):
+        for ar in getattr(self, "arrow_items", ()):
+            try:
+                ar.update_geom()
+            except Exception:
+                pass
 
     def _flush_density(self):
         self._density_pending = False
@@ -1689,7 +1781,8 @@ class ReplayChartWindow(QMdiSubWindow):
         self.ask_line.setPos(ask)
         acc = eng.account
         sig = self._marker_sig(acc)
-        if sig != self._marker_signature:   # 只在持仓/挂单/成交变化时重建标记
+        if getattr(self.plot.scene(), "dragItem", None) is None and sig != self._marker_signature:
+            # 拖动标签过程中不重建（销毁被拖动的项会崩溃），松手后下一次 refresh 再重建
             self._marker_signature = sig
             self._rebuild_markers(acc)
         if self.density_cb.isChecked():
@@ -1699,9 +1792,12 @@ class ReplayChartWindow(QMdiSubWindow):
         self.plot.setTitle(f"{eng.symbol} 回放  {idx + 1}/{eng.n} tick  价格 {mid:.2f}   买 {bid:.2f} / 卖 {ask:.2f}")
 
     def _rebuild_markers(self, acc):
+        if getattr(self.plot.scene(), "dragItem", None) is not None:
+            return   # 拖动标签中：不重建
         for l in self.pos_lines:
             self.plot.removeItem(l)
         self.pos_lines.clear()
+        self.arrow_items.clear()
         show_long = self.long_only.isChecked()
         show_short = self.short_only.isChecked()
         mid = self.engine.current_mid()
@@ -1745,6 +1841,14 @@ class ReplayChartWindow(QMdiSubWindow):
             line.setZValue(2)
             self.plot.addItem(line, ignoreBounds=True)
             self.pos_lines.append(line)
+            # 指向箭头：入场价 → 本单的 SL / TP（多单时区分归属）
+            if p.sl > 0 or p.tp > 0:
+                ar = PositionArrowItem(p.price_open, p.sl, p.tp, color)
+                ar.setZValue(2)
+                self.plot.addItem(ar, ignoreBounds=True)
+                ar.update_geom()
+                self.pos_lines.append(ar)
+                self.arrow_items.append(ar)
             # SL 按钮（未设置才显示，拖动设置）
             if p.sl <= 0:
                 SLTPButton(line, prefix="SL",
