@@ -2041,10 +2041,16 @@ class MainWindow(QMainWindow):
         self._sc_close = QShortcut(QKeySequence(Qt.Key_Space), self)
         self._sc_close.setContext(Qt.ApplicationShortcut)
         self._sc_close.activated.connect(self._on_close)
+        self._sc_step_back = QShortcut(QKeySequence(Qt.Key_Left), self)
+        self._sc_step_back.setContext(Qt.ApplicationShortcut)
+        self._sc_step_back.activated.connect(lambda: self._on_replay_step(-1))
+        self._sc_step_fwd = QShortcut(QKeySequence(Qt.Key_Right), self)
+        self._sc_step_fwd.setContext(Qt.ApplicationShortcut)
+        self._sc_step_fwd.activated.connect(lambda: self._on_replay_step(1))
 
     def _text_input_focused(self):
         w = QApplication.focusWidget()
-        return w is not None and isinstance(w, (QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox))
+        return w is not None and isinstance(w, (QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QDateEdit))
 
     def _on_sub_activated(self, sw):
         if isinstance(sw, ChartWindow):
@@ -2506,67 +2512,143 @@ class MainWindow(QMainWindow):
         w = QWidget()
         lay = QGridLayout(w)
         lay.setContentsMargins(6, 6, 6, 6)
-        lay.addWidget(QLabel("品种"), 0, 0)
+        lay.setHorizontalSpacing(8)
+        lay.setVerticalSpacing(4)
+
+        # ---- 第 0 行：数据 + 账户参数 ----
         self.replay_symbol = QComboBox()
-        lay.addWidget(self.replay_symbol, 0, 1)
-        lay.addWidget(QLabel("日期"), 0, 2)
+        self.replay_symbol.setMinimumWidth(120)
         self.replay_date = QDateEdit(QDate.currentDate())
         self.replay_date.setDisplayFormat("yyyy-MM-dd")
         self.replay_date.setCalendarPopup(True)
-        lay.addWidget(self.replay_date, 0, 3)
-        lay.addWidget(QLabel("初始资金"), 1, 0)
         self.replay_capital = QDoubleSpinBox()
         self.replay_capital.setRange(1, 1e9)
         self.replay_capital.setDecimals(2)
         self.replay_capital.setValue(10000.0)
-        lay.addWidget(self.replay_capital, 1, 1)
-        lay.addWidget(QLabel("杠杆"), 1, 2)
+        self.replay_capital.setFixedWidth(110)
         self.replay_leverage = QDoubleSpinBox()
         self.replay_leverage.setRange(1, 1000)
         self.replay_leverage.setValue(100.0)
-        lay.addWidget(self.replay_leverage, 1, 3)
-        lay.addWidget(QLabel("滑点(点)"), 2, 0)
+        self.replay_leverage.setFixedWidth(80)
         self.replay_slippage = QDoubleSpinBox()
         self.replay_slippage.setRange(0, 1000)
         self.replay_slippage.setDecimals(1)
-        self.replay_slippage.setValue(0.0)
-        lay.addWidget(self.replay_slippage, 2, 1)
-        lay.addWidget(QLabel("延迟(ms)"), 2, 2)
+        self.replay_slippage.setFixedWidth(70)
         self.replay_latency = QSpinBox()
         self.replay_latency.setRange(0, 60000)
-        self.replay_latency.setValue(0)
-        lay.addWidget(self.replay_latency, 2, 3)
-        lay.addWidget(QLabel("倍速"), 3, 0)
+        self.replay_latency.setFixedWidth(70)
+
+        pairs = [("品种", self.replay_symbol), ("日期", self.replay_date),
+                 ("初始资金", self.replay_capital), ("杠杆", self.replay_leverage),
+                 ("滑点(点)", self.replay_slippage), ("延迟(ms)", self.replay_latency)]
+        col = 0
+        for label, widget in pairs:
+            lay.addWidget(QLabel(label), 0, col)
+            lay.addWidget(widget, 0, col + 1)
+            col += 2
+
+        # ---- 第 1 行：播放控制 ----
         self.replay_speed = QComboBox()
         for s in [1, 2, 5, 10, 20, 50, 100, 200, 500]:
             self.replay_speed.addItem(f"{s}x", s)
         self.replay_speed.currentIndexChanged.connect(self._on_speed_changed)
-        lay.addWidget(self.replay_speed, 3, 1)
+        self.replay_step_combo = QComboBox()
+        for k in [1, 10, 100, 1000]:
+            self.replay_step_combo.addItem(f"{k}", k)
+        self.replay_step_combo.setFixedWidth(70)
+        self.replay_step_combo.setToolTip("←/→ 单步的 tick 步长")
+        self.replay_back_btn = QPushButton("◀ 后退")
+        self.replay_back_btn.clicked.connect(lambda: self._replay_step(-1))
+        self.replay_back_btn.setToolTip("单步后退（键盘 ←）")
         self.replay_btn = QPushButton("开始回放")
         self.replay_btn.clicked.connect(self.toggle_replay)
-        lay.addWidget(self.replay_btn, 3, 2)
+        self.replay_fwd_btn = QPushButton("前进 ▶")
+        self.replay_fwd_btn.clicked.connect(lambda: self._replay_step(1))
+        self.replay_fwd_btn.setToolTip("单步前进（键盘 →）")
         self.replay_stop_btn = QPushButton("停止")
         self.replay_stop_btn.clicked.connect(self.stop_replay)
-        lay.addWidget(self.replay_stop_btn, 3, 3)
-        # 全局进度条（带可见区间窗口高亮）
+
+        lay.addWidget(QLabel("倍速"), 1, 0)
+        lay.addWidget(self.replay_speed, 1, 1)
+        lay.addWidget(QLabel("步进"), 1, 2)
+        lay.addWidget(self.replay_step_combo, 1, 3)
+        ctl = QHBoxLayout()
+        ctl.setSpacing(6)
+        ctl.addWidget(self.replay_back_btn)
+        ctl.addWidget(self.replay_btn)
+        ctl.addWidget(self.replay_fwd_btn)
+        ctl.addWidget(self.replay_stop_btn)
+        ctl.addStretch(1)
+        lay.addLayout(ctl, 1, 4, 1, 6)
+        hint = QLabel("空格 播放/暂停 · ←/→ 单步")
+        hint.setStyleSheet("color: #888888;")
+        lay.addWidget(hint, 1, 10, 1, 2)
+
+        # ---- 进度条 ----
         self.replay_slider = RangeSlider()
         self.replay_slider.setRange(0, 1000)
+        self.replay_slider.setFocusPolicy(Qt.NoFocus)   # 避免抢 ←/→ 键（留给单步）
         self.replay_slider.sliderPressed.connect(self._on_slider_pressed)
         self.replay_slider.sliderMoved.connect(self._replay_seek_preview)
         self.replay_slider.sliderReleased.connect(self._replay_seek_commit)
-        lay.addWidget(QLabel("全局"), 4, 0)
-        lay.addWidget(self.replay_slider, 4, 1, 1, 6)
-        # 局部进度条（在可见区间内细致拉动）
+        lay.addWidget(QLabel("全局"), 2, 0)
+        lay.addWidget(self.replay_slider, 2, 1, 1, 11)
+
         self.replay_local_slider = QSlider(Qt.Horizontal)
         self.replay_local_slider.setRange(0, 1000)
+        self.replay_local_slider.setFocusPolicy(Qt.NoFocus)   # 避免抢 ←/→ 键
         self.replay_local_slider.sliderPressed.connect(self._on_slider_pressed)
         self.replay_local_slider.sliderMoved.connect(self._replay_local_seek)
         self.replay_local_slider.sliderReleased.connect(self._replay_seek_commit)
-        lay.addWidget(QLabel("局部"), 5, 0)
-        lay.addWidget(self.replay_local_slider, 5, 1, 1, 6)
+        lay.addWidget(QLabel("局部"), 3, 0)
+        lay.addWidget(self.replay_local_slider, 3, 1, 1, 11)
+
         self.replay_status = QLabel("未开始")
-        lay.addWidget(self.replay_status, 6, 0, 1, 7)
+        lay.addWidget(self.replay_status, 4, 0, 1, 12)
+        lay.setColumnStretch(11, 1)
         return w
+
+    def _replay_step(self, direction):
+        """键盘 ←/→（或按钮）单步回放：+1 前进，-1 后退（步长取「步进」下拉框）。"""
+        eng = self.replay_engine
+        if eng is None or eng.n == 0:
+            return
+        if self.replay_playing:
+            self.pause_replay()
+        try:
+            step = int(self.replay_step_combo.currentData() or 1)
+        except Exception:
+            step = 1
+        old = eng.idx
+        new_idx = max(0, min(eng.n - 1, old + int(direction) * step))
+        if new_idx == old:
+            return
+        if new_idx > old:
+            # 前向：逐 tick 走（挂单/止盈止损正常结算）
+            eng.advance_time(int(eng.times_msc[new_idx]), max_steps=new_idx - old)
+        else:
+            eng.rebuild(new_idx)   # 后退：按操作历史重建状态
+        self.replay_slider.blockSignals(True)
+        self.replay_slider.setValue(int(eng.idx / max(eng.n - 1, 1) * 1000))
+        self.replay_slider.blockSignals(False)
+        self._reset_replay_anchor()
+        self._update_range_indicators()
+        self._update_equity_curve()
+        if self.replay_chart is not None:
+            self.replay_chart.refresh()
+        acc = eng.account
+        mid = eng.current_mid()
+        t = datetime.fromtimestamp((eng.current_time_ms() - SERVER_OFFSET_MS) / 1000.0, tz=timezone.utc)
+        self.replay_status.setText(
+            f"{t.strftime('%H:%M:%S')}  价格 {mid:.2f}  净值 {acc.equity(mid):.2f}  "
+            f"浮盈 {acc.floating(mid):+.2f}  持仓 {len(acc.positions)}  [{eng.idx + 1}/{eng.n}]"
+        )
+        self._refresh_panels()
+
+    def _on_replay_step(self, direction):
+        if self._text_input_focused():
+            return
+        self._replay_step(direction)
 
     def start_replay(self):
         if not self._ensure_connected():
