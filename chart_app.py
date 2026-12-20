@@ -2047,6 +2047,16 @@ class MainWindow(QMainWindow):
         self._sc_step_fwd = QShortcut(QKeySequence(Qt.Key_Right), self)
         self._sc_step_fwd.setContext(Qt.ApplicationShortcut)
         self._sc_step_fwd.activated.connect(lambda: self._on_replay_step(1))
+        self._sc_play_pause = QShortcut(QKeySequence("P"), self)
+        self._sc_play_pause.setContext(Qt.ApplicationShortcut)
+        self._sc_play_pause.activated.connect(self._on_play_pause)
+
+    def _on_play_pause(self):
+        if self._text_input_focused():
+            return
+        if self.replay_engine is None:
+            return
+        self.toggle_replay()
 
     def _text_input_focused(self):
         w = QApplication.focusWidget()
@@ -2580,7 +2590,7 @@ class MainWindow(QMainWindow):
         ctl.addWidget(self.replay_stop_btn)
         ctl.addStretch(1)
         lay.addLayout(ctl, 1, 4, 1, 6)
-        hint = QLabel("空格 播放/暂停 · ←/→ 单步")
+        hint = QLabel("←/→ 单步 · P 播放/暂停")
         hint.setStyleSheet("color: #888888;")
         lay.addWidget(hint, 1, 10, 1, 2)
 
