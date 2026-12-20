@@ -1,0 +1,186 @@
+# mt5bridge 接口文档
+
+数据采集与交易执行两个独立模块，暴露稳定接口。**中间的分析模块只依赖本文件描述的接口**，改动分析逻辑不会影响这两个模块，反之亦然。
+
+## 目录结构
+
+```
+D:\VS_Code_P\mt5\
+├─ mt5bridge\            # 核心包（独立模块）
+│  ├─ __init__.py        # 对外导出
+│  ├─ session.py         # 共享连接与通用查询
+│  ├─ collector.py       # 数据收集模块
+│  └─ trader.py          # 交易执行模块
+├─ run_collector.py      # 采集 CLI 入口
+├─ run_trader.py         # 交易 CLI 入口
+└─ tick_data\            # 采集落盘数据（按天分文件）
+```
+
+---
+
+## 一、数据收集模块 `TickCollector`
+
+### 1.1 数据结构 `Tick`
+
+传给分析模块的实时单元（`on_tick` 回调的入参）：
+
+| 字段 | 类型 | 含义 |
+|------|------|------|
+| `time_ms` | int | 当天毫秒 0~86,399,999（纯 24 小时） |
+| `time_msc` | int | 服务器毫秒时间戳（跨天唯一，算频率/速度用） |
+| `bid` | float | 买价（2 位小数） |
+| `ask` | float | 卖价（2 位小数） |
+| `side` | int | 0=BID 变化，1=ASK 变化，2=双方同时变 |
+| `dt` | datetime | 本地时间（含日期，便于分组） |
+
+### 1.2 构造与启动
+
+```python
+from mt5bridge import TickCollector
+
+# 用法 A：纯采集落盘（后台写 CSV）
+c = TickCollector(symbol="XAUUSD", data_dir="tick_data")
+c.start()                 # 阻塞运行，Ctrl+C 停止
+
+# 用法 B：采集 + 实时逐条回调给分析模块
+def on_tick(tick):
+    # tick 是 Tick 对象；这里做频率/速度/意愿分析
+    ...
+
+c = TickCollector(symbol="XAUUSD", on_tick=on_tick)
+c.start()
+
+# 用法 C：后台线程运行，随时 stop()
+c = TickCollector(on_tick=on_tick)
+c.start_in_thread()
+...
+c.stop()
+```
+
+- 构造参数：`symbol`（默认 `XAUUSD`）、`data_dir`（默认项目根 `tick_data`）、`poll_interval`（默认 0.2s）、`on_tick`（回调，可选）。
+- 落盘格式：`tick_data/XAUUSD_<日期>.csv`，列 `time_ms,bid,ask,side`，价格 2 位小数，跨 0 点自动切新文件。
+- 保证：不漏 tick、同毫秒多笔不丢、逐条写入。
+
+---
+
+## 二、交易执行模块 `Trader`
+
+### 2.1 返回值 `OrderResult`
+
+所有下单方法统一返回 `OrderResult`：
+
+| 字段 | 含义 |
+|------|------|
+| `ok` | 是否成功（成交/部分成交/挂单成功） |
+| `retcode` | 服务器返回码（10009=成交） |
+| `retcode_text` | 可读文本 |
+| `deal` / `order` | 成交编号 / 订单编号 |
+| `volume` / `price` | 成交手数 / 价格 |
+
+### 2.2 方法
+
+```python
+from mt5bridge import Trader
+
+t = Trader(symbol="XAUUSD", magic=20261209, deviation=30)
+
+# 市价开仓
+t.buy(volume, sl=0, tp=0, comment="")     # 做多
+t.sell(volume, sl=0, tp=0, comment="")    # 做空
+
+# 平仓
+t.close(ticket)                            # 平指定持仓
+t.close_all()                              # 平全部
+
+# 挂单
+t.buy_limit(volume, price, sl, tp)         # 限价买
+t.sell_limit(volume, price, sl, tp)        # 限价卖
+t.buy_stop(volume, price, sl, tp)          # 止损买
+t.sell_stop(volume, price, sl, tp)         # 止损卖
+
+# 撤单 / 改单
+t.cancel(ticket)                           # 撤挂单
+t.set_sl_tp(ticket, sl, tp)                # 改持仓止损止盈
+
+# 查询
+t.positions()    # 持仓列表
+t.orders()       # 挂单列表
+t.account()      # 账户信息
+t.tick()         # 最新 tick
+t.symbol_info()  # 品种合约信息
+```
+
+---
+
+## 三、共享会话 `session`（一般无需直接调用）
+
+```python
+from mt5bridge import connect, disconnect, symbol_info, account_info, current_tick, is_trading_allowed
+```
+
+`collector` 与 `trader` 内部已自动处理连接；分析模块如需账户/品种信息，可调用这些函数或直接 `Trader().account()`。
+
+---
+
+## 四、分析模块对接示例（中间层，可随意改动）
+
+```python
+from mt5bridge import TickCollector, Trader
+
+trader = Trader()          # 执行模块实例
+state = {"last_msc": None}
+
+def on_tick(t):
+    # --- 你的分析逻辑，随便改，不影响 collector/trader ---
+    if state["last_msc"] is not None:
+        dt_ms = t.time_msc - state["last_msc"]   # 频率/速度
+        # ... 计算信号 ...
+        if signal == "buy":
+            r = trader.buy(0.01, sl=..., tp=...)
+            print(r.retcode_text)
+    state["last_msc"] = t.time_msc
+
+TickCollector(symbol="XAUUSD", on_tick=on_tick).start()
+```
+
+---
+
+## 五、CLI 入口
+
+```bash
+# 采集（后台常驻）
+python run_collector.py XAUUSD
+
+# 交易
+python run_trader.py buy 0.01
+python run_trader.py sell 0.01
+python run_trader.py close <ticket>
+python run_trader.py limit buy <price> 0.01
+python run_trader.py cancel <ticket>
+python run_trader.py positions
+```
+
+> 旧的 `collect_ticks.py` / `trade.py` 为历史脚本，已由本包取代。
+
+---
+
+## 六、看图 / 回放软件（chart_app.py）
+
+依赖安装（Windows，需本机已登录 MT5 终端）：
+
+```bash
+pip install -r requirements.txt
+```
+
+运行：
+
+```bash
+python chart_app.py
+```
+
+说明：
+
+- 启动后不自动连接，打开品种 / 搜索 / 回放时才连接 MT5；
+- 顶栏「画矩形」进入画图模式，图上拖动即可画矩形；双击矩形选中（描边 + 四角手柄），选中拖动能移动矩形，拖手柄能改尺寸；右键选中的矩形可「删除 / 无限向右延伸」；
+- 顶栏勾选「活跃度」按 5 秒桶统计 tick 数，柱状带贴在窗口底部显示（回放时只统计到当前回放位置，不泄露未来）；
+- `tick_data/`、`chart_rects.json`、`chart_layout.json` 属于本机数据 / 运行状态，未纳入 git，运行后自动生成。

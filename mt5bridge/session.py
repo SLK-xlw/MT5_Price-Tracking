@@ -1,0 +1,47 @@
+"""共享会话：MT5 连接与通用查询（连接是进程级全局的，collector 与 trader 共用）"""
+from datetime import datetime, timezone
+
+import MetaTrader5 as mt5
+
+
+def connect():
+    """建立到 MT5 终端的连接（幂等，重复调用安全）。返回是否成功。"""
+    return bool(mt5.initialize())
+
+
+def disconnect():
+    """断开连接。"""
+    mt5.shutdown()
+
+
+def ensure_symbol(symbol):
+    """把品种加入市场报价（行情/交易前需要）。"""
+    return bool(mt5.symbol_select(symbol, True))
+
+
+def server_offset_ms(symbol):
+    """返回「服务器时间 - UTC」的毫秒差（TradeMax 约 +2 小时 = 7192xxx ms）。"""
+    utc_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    t = mt5.symbol_info_tick(symbol)
+    if t is None:
+        return 0
+    return int(t.time_msc) - utc_ms
+
+
+def symbol_info(symbol):
+    return mt5.symbol_info(symbol)
+
+
+def account_info():
+    return mt5.account_info()
+
+
+def current_tick(symbol):
+    return mt5.symbol_info_tick(symbol)
+
+
+def is_trading_allowed():
+    """终端与账户是否都允许交易。"""
+    ti = mt5.terminal_info()
+    ai = mt5.account_info()
+    return bool(ti and ai and ti.trade_allowed and ai.trade_allowed)

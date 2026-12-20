@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# tick 数据（体积很大，运行时从 MT5 拉取 / 采集生成）
+tick_data/
+
+# 本机运行状态（窗口布局 / 画图矩形）
+chart_layout.json
+chart_rects.json

@@ -1,0 +1,2429 @@
+"""PC 看图软件（PySide6 + pyqtgraph）：纯价格路径，多品种 MDI 子窗口，缩放/平移/滚轮内置。
+
+布局：
+  题头（工具栏）：账户信息 + 连接状态 + 手数 + 重连按钮
+  左侧（QDockWidget）：品种搜索 + 收藏 + 最近
+  中央（QMdiArea）：每个品种一个独立子窗口，可拖拽/缩放/平铺
+  底部（QDockWidget）：订单（当前/历史/预警）+ 历史回放
+数据流：打开时拉当天历史 + 每 500ms 轮询追加实时 tick（边展示边落盘）
+"""
+import sys
+import os
+import json
+import time
+from datetime import datetime, timezone, timedelta
+
+import numpy as np
+
+from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate
+from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
+    QListWidget, QPushButton, QMdiArea, QMdiSubWindow, QDockWidget, QToolBar,
+    QSizePolicy, QMenu, QMenuBar, QTableWidget, QTableWidgetItem, QHeaderView,
+    QDoubleSpinBox, QTabWidget, QSpinBox, QComboBox, QSlider, QStyleOptionSlider, QStyle, QCheckBox, QDateEdit,
+    QGraphicsRectItem, QGraphicsItem,
+)
+import pyqtgraph as pg
+
+from mt5bridge.manager import SymbolManager
+from mt5bridge.trader import Trader
+from replay import PaperAccount, ReplayEngine
+
+POLL_MS = 100
+STATUS_MS = 3000
+SERVER_OFFSET_MS = 2 * 3600 * 1000   # 服务器时区偏移（UTC+2）：time_msc 比真实 UTC 快 2 小时
+DEFAULT_VOLUME = 0.01                 # 执行手数
+DEFAULT_VIEW_SECONDS = 3600           # 默认视图：最近 1 小时
+INITIAL_DAYS = 1                      # 打开时先加载最近 1 天
+EQUITY_WINDOW = 3600                  # 资金曲线副图跟随窗口：最近 1 小时
+LAYOUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chart_layout.json")
+
+pg.setConfigOptions(antialias=True, background="k", foreground="w")
+
+DARK_QSS = """
+QMainWindow, QMdiArea, QDockWidget, QWidget { background-color: #0d0d0d; color: #e0e0e0; }
+QToolBar { background-color: #1a1a1a; border: none; spacing: 6px; }
+QLabel { color: #e0e0e0; }
+QLineEdit { background-color: #1e1e1e; color: #e0e0e0; border: 1px solid #333; padding: 4px; }
+QListWidget { background-color: #141414; color: #e0e0e0; border: 1px solid #2a2a2a; }
+QPushButton { background-color: #2a2a2a; color: #e0e0e0; border: none; padding: 5px 14px; }
+QPushButton:hover { background-color: #3a3a3a; }
+QTableWidget { gridline-color: #888888; }
+"""
+
+
+class DragZoomDateAxis(pg.DateAxisItem):
+    """时间轴：左键左右拖动 = 横向缩放（左拉宽/右拉窄）。"""
+
+    def mouseDragEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            vb = self.linkedView()
+            if vb is not None:
+                dx = ev.pos().x() - ev.lastPos().x()
+                if dx != 0:
+                    factor = 1.0 + dx * 0.005
+                    vb.scaleBy(s=(factor, 1.0))
+                    ev.accept()
+                    return
+        super().mouseDragEvent(ev)
+
+
+class DragZoomPriceAxis(pg.AxisItem):
+    """价格轴：左键上下拖动 = 纵向缩放（上拉长/下拉短）。"""
+
+    def mouseDragEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            vb = self.linkedView()
+            if vb is not None:
+                dy = ev.pos().y() - ev.lastPos().y()
+                if dy != 0:
+                    factor = 1.0 + dy * 0.005
+                    vb.scaleBy(s=(1.0, factor))
+                    ev.accept()
+                    return
+        super().mouseDragEvent(ev)
+
+
+class CornerHandle(QGraphicsRectItem):
+    """矩形角点手柄：拖动调整尺寸。"""
+    SIZE = 8
+
+    def __init__(self, rect, corner):
+        super().__init__(-self.SIZE / 2, -self.SIZE / 2, self.SIZE, self.SIZE)
+        self.rect = rect
+        self.corner = corner
+        self.setPen(pg.mkPen("#ffeb3b", width=1))
+        self.setBrush(pg.mkBrush("#ffeb3b"))
+        self.setZValue(2)
+        self.setAcceptHoverEvents(True)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)  # 固定像素大小，正方形
+        self._dragging = False
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self._dragging = True
+            ev.accept()
+        else:
+            super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if self._dragging:
+            vb = self.rect.vb
+            view = vb.mapSceneToView(ev.scenePos())
+            self.rect.resize_corner_to(self.corner, view.x(), view.y())
+            ev.accept()
+        else:
+            super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._dragging:
+            self._dragging = False
+            self.rect.vb._save_rects()
+            ev.accept()
+        else:
+            super().mouseReleaseEvent(ev)
+
+
+class DrawRect(QGraphicsRectItem):
+    """可选中（描边+四角手柄）、可调整、可删除/无限向右延伸的矩形。"""
+
+    def __init__(self, x, y, w, h, vb, infinite=False):
+        super().__init__(x, y, w, h)
+        self.vb = vb
+        self.infinite = infinite
+        self.setPen(pg.mkPen(None))                  # 默认不描边
+        self.setBrush(pg.mkBrush(255, 235, 59, 40))  # 淡黄，透明度约 40
+        self.setZValue(1.5)                           # 高于遮罩(1)、低于光标/水平线(2)，半透明不挡价格路径
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+        self.setAcceptHoverEvents(True)
+        self._handles = []
+        self._dragging = False
+        self._drag_last = None
+        self._create_handles()
+
+    def _create_handles(self):
+        for corner in ("tl", "tr", "bl", "br"):
+            h = CornerHandle(self, corner)
+            h.setVisible(False)
+            self.vb.addItem(h, ignoreBounds=True)
+            self._handles.append(h)
+        self._update_handles()
+
+    def _update_handles(self):
+        r = self.rect()
+        pts = {"tl": (r.left(), r.top()), "tr": (r.right(), r.top()),
+               "bl": (r.left(), r.bottom()), "br": (r.right(), r.bottom())}
+        for h in self._handles:
+            if self.infinite and h.corner in ("tr", "br"):
+                continue   # 无限矩形右侧手柄不显示
+            x, y = pts[h.corner]
+            h.setPos(x, y)
+
+    def itemChange(self, change, value):
+        if change == QGraphicsItem.GraphicsItemChange.ItemSelectedHasChanged:
+            if value:
+                self.setPen(pg.mkPen("#ffeb3b", width=1))   # 选中显示描边
+                for h in self._handles:
+                    if self.infinite and h.corner in ("tr", "br"):
+                        h.setVisible(False)
+                    else:
+                        h.setVisible(True)
+            else:
+                self.setPen(pg.mkPen(None))                  # 取消选中隐藏描边
+                for h in self._handles:
+                    h.setVisible(False)
+        return super().itemChange(change, value)
+
+    def resize_corner_to(self, corner, x, y):
+        r = self.rect()
+        if "l" in corner:
+            r.setLeft(min(x, r.right() - 0.0001))
+        if "r" in corner:
+            r.setRight(max(x, r.left() + 0.0001))
+        if "t" in corner:
+            r.setTop(min(y, r.bottom() - 0.0001))
+        if "b" in corner:
+            r.setBottom(max(y, r.top() + 0.0001))
+        self.setRect(r)
+        self._update_handles()
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.RightButton:
+            if self.isSelected():
+                # 只有已选中的矩形才显示 删除/无限 菜单
+                self.vb._suppress_context = True
+                menu = QMenu()
+                act_del = menu.addAction("删除")
+                act_inf = menu.addAction("无限向右延伸")
+                chosen = menu.exec(ev.screenPos())
+                if chosen == act_del:
+                    self._remove()
+                elif chosen == act_inf:
+                    self._extend_infinite()
+                ev.accept()
+            else:
+                # 未选中的矩形：不拦截右键，让图表右键（下单）生效
+                ev.ignore()
+        elif ev.button() == Qt.LeftButton:
+            if self.isSelected():
+                # 选中状态：左键拖动移动矩形
+                self._dragging = True
+                self._drag_last = self.vb.mapSceneToView(ev.scenePos())
+                ev.accept()
+            else:
+                # 未选中：不拦截，让 ViewBox 拖动平移图表（选中靠双击）
+                ev.ignore()
+        else:
+            ev.ignore()
+
+    def mouseMoveEvent(self, ev):
+        if self._dragging:
+            pos = self.vb.mapSceneToView(ev.scenePos())
+            dx = pos.x() - self._drag_last.x()
+            dy = pos.y() - self._drag_last.y()
+            self._drag_last = pos
+            r = self.rect()
+            r.translate(dx, dy)   # 平移矩形
+            self.setRect(r)
+            self._update_handles()
+            ev.accept()
+        else:
+            super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._dragging:
+            self._dragging = False
+            self.vb._save_rects()
+            ev.accept()
+        else:
+            super().mouseReleaseEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self.vb.select_rect(self)   # 双击选中
+            ev.accept()
+        else:
+            super().mouseDoubleClickEvent(ev)
+
+    def _remove(self):
+        for h in self._handles:
+            self.vb.removeItem(h)
+        self.vb.removeItem(self)
+        if self in self.vb.rect_items:
+            self.vb.rect_items.remove(self)
+        self.vb._save_rects()
+
+    def _extend_infinite(self):
+        self.infinite = True
+        r = self.rect()
+        r.setRight(2e9)   # 无限向右（约 2033 年，足够覆盖未来数据，避免超大浮点导致填充渲染异常）
+        self.setRect(r)
+        self._update_handles()
+        self.vb._save_rects()
+
+
+class DrawViewBox(pg.ViewBox):
+    """支持矩形画图的 ViewBox：点按起点、拖动松手为终点，淡黄色半透明填充，按天保存。"""
+    RECT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chart_rects.json")
+
+    def __init__(self, *args, symbol=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.symbol = symbol or "UNKNOWN"
+        self.draw_mode = False
+        self._rect_start = None
+        self._rect_temp = None
+        self.rect_items = []
+        self.load_rects()
+
+    def _date_key(self):
+        return datetime.now(timezone(timedelta(hours=2))).strftime("%Y-%m-%d")
+
+    def _read_rects_file(self):
+        if not os.path.exists(self.RECT_FILE):
+            return {}
+        try:
+            with open(self.RECT_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _save_rects(self):
+        data = self._read_rects_file()
+        key = self._date_key()
+        data.setdefault(key, {})
+        rects = []
+        for r in self.rect_items:
+            rect = r.rect()
+            rects.append({"x": rect.left(), "y": rect.top(), "w": rect.width(),
+                          "h": rect.height(), "infinite": r.infinite})
+        data[key][self.symbol] = rects
+        try:
+            with open(self.RECT_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def load_rects(self):
+        data = self._read_rects_file()
+        key = self._date_key()
+        for d in data.get(key, {}).get(self.symbol, []):
+            try:
+                w = d.get("w", 0)
+                h = d.get("h", 0)
+                if w <= 0 or h <= 0:
+                    continue
+                r = DrawRect(d.get("x", 0), d.get("y", 0), w, h, self, infinite=d.get("infinite", False))
+                self.addItem(r, ignoreBounds=True)
+                self.rect_items.append(r)
+            except Exception:
+                pass
+
+    def set_draw_mode(self, enabled):
+        self.draw_mode = enabled
+        if not enabled:
+            self._rect_start = None
+            if self._rect_temp is not None:
+                self.removeItem(self._rect_temp)
+                self._rect_temp = None
+
+    def _mk_temp_rect(self, x0, y0, x1, y1):
+        r = QGraphicsRectItem(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+        r.setPen(pg.mkPen(None))
+        r.setBrush(pg.mkBrush(255, 235, 59, 40))
+        r.setZValue(1.5)
+        self.addItem(r, ignoreBounds=True)
+        return r
+
+    def _mk_final_rect(self, x0, y0, x1, y1):
+        r = DrawRect(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0), self)
+        self.addItem(r, ignoreBounds=True)
+        return r
+
+    def select_rect(self, rect):
+        for r in self.rect_items:
+            r.setSelected(r is rect)
+
+    def deselect_all(self):
+        for r in self.rect_items:
+            r.setSelected(False)
+
+    def mousePressEvent(self, ev):
+        if self.draw_mode and ev.button() == Qt.LeftButton:
+            pos = self.mapSceneToView(ev.scenePos())
+            self._rect_start = (pos.x(), pos.y())
+            ev.accept()
+            return
+        if ev.button() == Qt.LeftButton:
+            self.deselect_all()   # 单击取消选中（选中靠双击）
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if self.draw_mode and self._rect_start is not None:
+            pos = self.mapSceneToView(ev.scenePos())
+            x0, y0 = self._rect_start
+            x1, y1 = pos.x(), pos.y()
+            if self._rect_temp is None:
+                self._rect_temp = self._mk_temp_rect(x0, y0, x1, y1)
+            else:
+                self._rect_temp.setRect(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self.draw_mode and self._rect_start is not None:
+            pos = self.mapSceneToView(ev.scenePos())
+            x0, y0 = self._rect_start
+            x1, y1 = pos.x(), pos.y()
+            self._rect_start = None
+            if self._rect_temp is not None:
+                self.removeItem(self._rect_temp)
+                self._rect_temp = None
+            if abs(x1 - x0) > 0 and abs(y1 - y0) > 0:
+                self.rect_items.append(self._mk_final_rect(x0, y0, x1, y1))
+                self._save_rects()
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+
+class DefaultViewPlotItem(pg.PlotItem):
+    """A 键回到默认尺度（最近 N 秒），而不是全图。"""
+
+    def __init__(self, *args, default_view_fn=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._default_view_fn = default_view_fn
+
+    def autoBtnClicked(self):
+        if self._default_view_fn is not None:
+            self._default_view_fn()
+
+
+class RangeSlider(QSlider):
+    """带高亮区间（区间窗口）的进度条。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(Qt.Horizontal, *args, **kwargs)
+        self._hl = (0, 0)   # 高亮区间（0-1000）
+
+    def set_highlight(self, a, b):
+        self._hl = (min(a, b), max(a, b))
+        self.update()
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        groove = self.style().subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+        a, b = self._hl
+        if b <= a:
+            return
+        ax = groove.left() + a / 1000.0 * groove.width()
+        bx = groove.left() + b / 1000.0 * groove.width()
+        p = QPainter(self)
+        p.fillRect(QRectF(ax, groove.top(), bx - ax, groove.height()), QColor(255, 152, 0, 70))
+        p.end()
+
+
+class SLTPButton(pg.InfLineLabel):
+    """SL/TP 控制标签：拖动设置/调整，点击取消。"""
+
+    def __init__(self, line, prefix="SL", profit_fn=None, volume=0.0, detail=False,
+                 move_line=False, on_finish=None, on_cancel=None, **kwds):
+        self.prefix = prefix
+        self.profit_fn = profit_fn
+        self.volume = volume
+        self.detail = detail
+        self.move_line = move_line
+        self.on_finish = on_finish
+        self.on_cancel = on_cancel
+        self._last_price = None
+        kwds.setdefault("movable", True)
+        super().__init__(line, text="", **kwds)
+
+    def _text_for(self, price):
+        if self.detail:
+            if self.profit_fn is not None:
+                return f"× {self.volume} {self.profit_fn(price):+.2f} {self.prefix}"
+            return f"× {self.volume} {self.prefix}"
+        return self.prefix
+
+    def valueChanged(self):
+        if not self.isVisible():
+            return
+        self.setText(self._text_for(self.line.value()))
+        self.updatePosition()
+
+    def mouseDragEvent(self, ev):
+        if self.movable and ev.button() == Qt.LeftButton:
+            ev.accept()
+            if ev.isStart():
+                self.moving = True
+                if self.move_line:
+                    self._orig_pen = self.line.pen
+                    gray = QPen(self.line.pen)
+                    gray.setColor(QColor("#9e9e9e"))
+                    self.line.setPen(gray)   # 拖动时原线变灰
+            if not self.moving:
+                return
+            vb = self.getViewBox()
+            if vb is not None:
+                view = vb.mapSceneToView(ev.scenePos())
+                self._last_price = float(view.y())
+                if self.move_line:
+                    self.line.setValue(self._last_price)   # 实时移动线（跟随鼠标）
+                else:
+                    self.setText(self._text_for(self._last_price))
+                    self.updatePosition()
+            if ev.isFinish():
+                self.moving = False
+                if self.move_line and hasattr(self, "_orig_pen"):
+                    self.line.setPen(self._orig_pen)   # 恢复原样式
+                if self.on_finish is not None and self._last_price is not None:
+                    self.on_finish(self._last_price)
+
+    def mouseClickEvent(self, ev):
+        if ev.button() == Qt.LeftButton and self.on_cancel is not None:
+            self.on_cancel()
+            ev.accept()
+        else:
+            super().mouseClickEvent(ev)
+
+
+class ClickableLabel(pg.InfLineLabel):
+    """可点击的订单标签：点击关闭该订单。"""
+
+    def __init__(self, line, text="", on_click=None, **kwds):
+        self.on_click = on_click
+        super().__init__(line, text=text, **kwds)
+
+    def mouseClickEvent(self, ev):
+        if ev.button() == Qt.LeftButton and self.on_click is not None:
+            self.on_click()
+            ev.accept()
+        else:
+            super().mouseClickEvent(ev)
+
+
+def compute_density(times_sec):
+    """按 5 秒桶统计 tick 密度（活跃度），返回柱中心、归一化密度、柱宽。"""
+    if times_sec is None or len(times_sec) < 2:
+        return None
+    tmin = float(times_sec[0])
+    tmax = float(times_sec[-1])
+    if tmax <= tmin:
+        return None
+    start = np.floor(tmin / 5.0) * 5.0
+    end = np.ceil(tmax / 5.0) * 5.0
+    bins = np.arange(start, end + 5.0, 5.0)
+    if len(bins) < 2:
+        return None
+    hist, edges = np.histogram(times_sec, bins=bins)
+    max_c = float(hist.max()) if hist.max() > 0 else 1.0
+    norm = hist / max_c
+    centers = (edges[:-1] + edges[1:]) / 2.0
+    return centers, norm, 5.0
+
+
+class ChartWindow(QMdiSubWindow):
+    """单个品种的纯价格路径子窗口（缩放/平移由 pyqtgraph 内置）。"""
+
+    def __init__(self, manager, symbol, notify=None, get_volume=None, add_alert=None, get_alerts=None):
+        super().__init__()
+        self.manager = manager
+        self.symbol = symbol
+        self.notify = notify
+        self.get_volume = get_volume
+        self.add_alert = add_alert
+        self.get_alerts = get_alerts
+        self.times_msc = None
+        self.prices = None
+        self._backfilling = False
+        self.setWindowTitle(symbol)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.resize(780, 420)
+
+        axis = DragZoomDateAxis(orientation="bottom", utcOffset=2 * 3600)
+        y_axis = DragZoomPriceAxis(orientation="right")
+        self.vb = DrawViewBox(symbol=symbol)
+        self.plot = pg.PlotWidget(plotItem=DefaultViewPlotItem(axisItems={"bottom": axis, "right": y_axis}, viewBox=self.vb, default_view_fn=self.default_view))
+        self.plot.showGrid(x=True, y=True, alpha=0.3)
+        self.plot.setLabel("right", "价格")
+        self.plot.setLabel("bottom", "时间")
+        self.plot.getPlotItem().showAxis("right")
+        self.plot.getPlotItem().hideAxis("left")
+        self.plot.getPlotItem().showButtons()
+
+        self.curve = self.plot.plot([], [], pen=pg.mkPen("#4da6ff", width=1))
+        self.curve.setDownsampling(auto=True, method="peak")
+        self.curve.setClipToView(True)
+        self.price_line = pg.InfiniteLine(angle=0, pen=pg.mkPen("#ffff00", width=2))
+        self.plot.addItem(self.price_line)
+        self.v_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#808080", style=Qt.DashLine))
+        self.h_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#808080", style=Qt.DashLine))
+        self.v_line.setVisible(False)
+        self.h_line.setVisible(False)
+        self.plot.addItem(self.v_line, ignoreBounds=True)
+        self.plot.addItem(self.h_line, ignoreBounds=True)
+        self.cross_label = pg.TextItem("", color="#e0e0e0", fill="#1a1a1a", anchor=(0, 0))
+        self.cross_label.setVisible(False)
+        self.plot.addItem(self.cross_label, ignoreBounds=True)
+        self.proxy = pg.SignalProxy(self.plot.scene().sigMouseMoved, rateLimit=60, slot=self._on_mouse_moved)
+        # 顶部左上角控制条：手数 + ×2 + 只做多/只做空（每个窗口独立）
+        container = QWidget()
+        container_lay = QVBoxLayout(container)
+        container_lay.setContentsMargins(0, 0, 0, 0)
+        container_lay.setSpacing(0)
+        strip = QWidget()
+        strip_lay = QHBoxLayout(strip)
+        strip_lay.setContentsMargins(4, 2, 4, 2)
+        strip_lay.setSpacing(6)
+        strip_lay.addWidget(QLabel("手数"))
+        self.volume_spin = QDoubleSpinBox()
+        self.volume_spin.setRange(0.01, 100.0)
+        self.volume_spin.setDecimals(2)
+        self.volume_spin.setSingleStep(0.01)
+        self.volume_spin.setValue(DEFAULT_VOLUME)
+        self.volume_spin.setFixedWidth(80)
+        strip_lay.addWidget(self.volume_spin)
+        self.double_btn = QPushButton("×2")
+        self.double_btn.setFixedWidth(38)
+        self.double_btn.clicked.connect(self._double_volume)
+        strip_lay.addWidget(self.double_btn)
+        self.half_btn = QPushButton("/2")
+        self.half_btn.setFixedWidth(38)
+        self.half_btn.clicked.connect(self._half_volume)
+        strip_lay.addWidget(self.half_btn)
+        self.long_only = QCheckBox("只做多")
+        self.long_only.toggled.connect(self._on_filter_changed)
+        strip_lay.addWidget(self.long_only)
+        self.short_only = QCheckBox("只做空")
+        self.short_only.toggled.connect(self._on_filter_changed)
+        strip_lay.addWidget(self.short_only)
+        self.rect_btn = QPushButton("画矩形")
+        self.rect_btn.setCheckable(True)
+        self.rect_btn.toggled.connect(self._toggle_rect_mode)
+        strip_lay.addWidget(self.rect_btn)
+        self.density_cb = QCheckBox("活跃度")
+        self.density_cb.toggled.connect(self._toggle_density)
+        strip_lay.addWidget(self.density_cb)
+        strip_lay.addStretch(1)
+        container_lay.addWidget(strip)
+        container_lay.addWidget(self.plot)
+        self.setWidget(container)
+        self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_range_changed)
+        self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_density_range_changed)
+
+        self.trader = Trader(symbol=symbol)
+        si = self.manager.symbol_info(symbol)
+        self.contract_size = si.trade_contract_size if si else 1.0
+        self.entry_lines = []
+        self.deal_items = []
+        self.separator_lines = []
+        self.alert_lines = []
+        self._density_bars = None
+        self._density_centers = None
+        self._density_norm = None
+        self._density_width = 5.0
+
+        self.plot.getPlotItem().vb.setMenuEnabled(False)
+        self.plot.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.plot.customContextMenuRequested.connect(self._show_context_menu)
+
+        self.load_history()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start(POLL_MS)
+        self.pos_timer = QTimer(self)
+        self.pos_timer.timeout.connect(self.refresh_positions)
+        self.pos_timer.timeout.connect(self.refresh_deals)
+        self.pos_timer.timeout.connect(self.refresh_alerts)
+        self.pos_timer.start(2000)
+        self.refresh_positions()
+        self.refresh_deals()
+        self.refresh_alerts()
+
+    # ---------- 数据 ----------
+    def load_history(self):
+        try:
+            ticks = self.manager.days_ticks(self.symbol, INITIAL_DAYS)
+            if ticks is not None and len(ticks):
+                tm = ticks["time_msc"].astype(np.int64)
+                bid = ticks["bid"].astype(np.float64)
+                ask = ticks["ask"].astype(np.float64)
+                self.times_msc = tm
+                self.prices = (bid + ask) / 2.0
+                self.manager.save_ticks(self.symbol, ticks, overwrite=True)
+            else:
+                self.times_msc = None
+                self.prices = None
+        except Exception as e:
+            self.times_msc = None
+            self.prices = None
+            self.plot.setTitle(f"{self.symbol} 加载失败: {e}")
+        self.redraw()
+        self.refresh_day_separators()
+        self.default_view()
+
+    def poll(self):
+        try:
+            if self.times_msc is None or len(self.times_msc) == 0:
+                return
+            last_ms = int(self.times_msc[-1])
+            new = self.manager.new_ticks(self.symbol, last_ms)
+            if new is not None and len(new):
+                tm = new["time_msc"].astype(np.int64)
+                bid = new["bid"].astype(np.float64)
+                ask = new["ask"].astype(np.float64)
+                keep = tm > last_ms   # copy_ticks_range 是闭区间，过滤掉已存在的
+                tm = tm[keep]
+                mid = (bid[keep] + ask[keep]) / 2.0
+                if len(tm):
+                    self.times_msc = np.concatenate([self.times_msc, tm])
+                    self.prices = np.concatenate([self.prices, mid])
+                    self.redraw()
+                    try:
+                        self.manager.save_ticks(self.symbol, new, overwrite=False)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    # ---------- 绘制 ----------
+    def redraw(self):
+        if self.times_msc is None or len(self.times_msc) == 0:
+            return
+        x = (self.times_msc - SERVER_OFFSET_MS) / 1000.0
+        y = self.prices
+        self.curve.setData(x, y)
+        self.price_line.setPos(float(y[-1]))
+        self.plot.setTitle(f"{self.symbol}   {len(self.times_msc)} tick   最新 {y[-1]:.2f}")
+        if self.density_cb.isChecked():
+            self._compute_density_data()
+            self._refresh_density_bars()
+
+    def _on_mouse_moved(self, evt):
+        pos = evt[0]
+        vb = self.plot.getPlotItem().vb
+        if vb.sceneBoundingRect().contains(pos):
+            mouse = vb.mapSceneToView(pos)
+            self.v_line.setPos(mouse.x())
+            self.h_line.setPos(mouse.y())
+            self.v_line.setVisible(True)
+            self.h_line.setVisible(True)
+            t = datetime.fromtimestamp(mouse.x(), tz=timezone(timedelta(hours=2)))
+            self.cross_label.setText(f"{mouse.y():.2f}  {t.strftime('%H:%M:%S')}")
+            self.cross_label.setPos(mouse.x(), mouse.y())
+            self.cross_label.setVisible(True)
+        else:
+            self.v_line.setVisible(False)
+            self.h_line.setVisible(False)
+            self.cross_label.setVisible(False)
+
+    def default_view(self):
+        if self.times_msc is None or len(self.times_msc) == 0:
+            return
+        last_t = (self.times_msc[-1] - SERVER_OFFSET_MS) / 1000.0
+        first_t = last_t - DEFAULT_VIEW_SECONDS
+        mask = (self.times_msc - SERVER_OFFSET_MS) / 1000.0 >= first_t
+        ys = self.prices[mask]
+        vb = self.plot.getPlotItem().vb
+        vb.setXRange(first_t, last_t, padding=0.02)
+        if len(ys):
+            ymin, ymax = float(ys.min()), float(ys.max())
+            pad = (ymax - ymin) * 0.05 or ymax * 0.0005
+            vb.setYRange(ymin - pad, ymax + pad, padding=0.02)
+
+    def _on_range_changed(self):
+        if self.times_msc is None or len(self.times_msc) == 0 or self._backfilling:
+            return
+        xmin = self.plot.getPlotItem().vb.viewRange()[0][0]
+        earliest_t = (self.times_msc[0] - SERVER_OFFSET_MS) / 1000.0
+        if xmin < earliest_t:
+            self._backfill_previous()
+
+    def _backfill_previous(self):
+        self._backfilling = True
+        try:
+            earliest_ms = int(self.times_msc[0])
+            earliest_date = datetime.fromtimestamp(earliest_ms / 1000.0, tz=timezone.utc).date()
+            prev_date = earliest_date - timedelta(days=1)
+            ticks = self.manager.day_ticks(self.symbol, prev_date)
+            if ticks is None or len(ticks) == 0:
+                return
+            tm = ticks["time_msc"].astype(np.int64)
+            bid = ticks["bid"].astype(np.float64)
+            ask = ticks["ask"].astype(np.float64)
+            mid = (bid + ask) / 2.0
+            keep = tm < earliest_ms
+            tm = tm[keep]
+            mid = mid[keep]
+            if len(tm):
+                self.times_msc = np.concatenate([tm, self.times_msc])
+                self.prices = np.concatenate([mid, self.prices])
+                self.redraw()
+                self.refresh_day_separators()
+        except Exception:
+            pass
+        finally:
+            self._backfilling = False
+
+    # ---------- 执行 ----------
+    def _msg(self, text):
+        if self.notify:
+            self.notify(text)
+
+    def _volume(self):
+        try:
+            return float(self.volume_spin.value())
+        except Exception:
+            return DEFAULT_VOLUME
+
+    def _double_volume(self):
+        self.volume_spin.setValue(self.volume_spin.value() * 2)
+
+    def _half_volume(self):
+        self.volume_spin.setValue(self.volume_spin.value() / 2)
+
+    def _toggle_rect_mode(self, enabled):
+        self.vb.set_draw_mode(enabled)
+
+    def _toggle_density(self, enabled):
+        if enabled:
+            self._compute_density_data()
+            self._refresh_density_bars()
+        else:
+            self._remove_density_bars()
+
+    def _on_density_range_changed(self, *args):
+        if not getattr(self, "_density_pending", False):
+            self._density_pending = True
+            QTimer.singleShot(0, self._flush_density)
+
+    def _flush_density(self):
+        self._density_pending = False
+        try:
+            if not self.density_cb.isChecked():
+                return
+            yr = self.plot.getPlotItem().vb.viewRange()[1]
+            if self._density_bars is not None and (float(yr[0]), float(yr[1])) == getattr(self, "_density_last_y", None):
+                return   # 只有 y 范围没变（横向拖动）就无需重建
+            self._refresh_density_bars()
+        except Exception as e:
+            print(f"[density] {e}")
+
+    def _compute_density_data(self):
+        ts = (self.times_msc - SERVER_OFFSET_MS) / 1000.0 if self.times_msc is not None else None
+        data = compute_density(ts)
+        if data is None:
+            self._density_centers = None
+            self._density_norm = None
+        else:
+            self._density_centers, self._density_norm, self._density_width = data
+
+    def _refresh_density_bars(self):
+        if not self.density_cb.isChecked() or self._density_centers is None:
+            return
+        ymin, ymax = self.plot.getPlotItem().vb.viewRange()[1]
+        view_h = max(ymax - ymin, 1e-9)
+        heights = self._density_norm * view_h * 0.25
+        baseline = ymin   # 始终锚定在窗口底部，向上延伸
+        # 必须整件重建而不是 setOpts：pyqtgraph 的 setOpts 先改数据再 prepareGeometryChange，
+        # Qt 场景只失效新包围盒，旧位置的像素不会重绘 -> 拖动后留下残影/柱子被剔除
+        self._remove_density_bars()
+        self._density_bars = pg.BarGraphItem(
+            x=self._density_centers, height=heights, width=self._density_width, y0=baseline,
+            brush=pg.mkBrush(255, 152, 0, 50), pen=pg.mkPen(None),
+        )
+        self._density_bars.setZValue(0.5)   # 在价格路径(0)之上、遮罩(1)之下，始终可见
+        self.plot.addItem(self._density_bars, ignoreBounds=True)
+        self._density_last_y = (float(ymin), float(ymax))
+
+    def _remove_density_bars(self):
+        if hasattr(self, "_density_bars") and self._density_bars is not None:
+            self.plot.removeItem(self._density_bars)
+            self._density_bars = None
+        self._density_last_y = None
+
+    def _on_filter_changed(self):
+        self.refresh_positions()
+
+    def execute_long(self):
+        r = self.trader.buy(self._volume(), comment="w_long")
+        self.refresh_positions()
+        self._msg(f"{self.symbol} 做多 {'✓' if r.ok else '✗'} {r.retcode_text}" + (f" @ {r.price:.2f}" if r.ok else ""))
+
+    def execute_short(self):
+        r = self.trader.sell(self._volume(), comment="s_short")
+        self.refresh_positions()
+        self._msg(f"{self.symbol} 做空 {'✓' if r.ok else '✗'} {r.retcode_text}" + (f" @ {r.price:.2f}" if r.ok else ""))
+
+    def close_position(self):
+        results = self.trader.close_all()
+        self.refresh_positions()
+        if not results:
+            self._msg(f"{self.symbol} 无持仓")
+        else:
+            ok = all(x.ok for x in results)
+            self._msg(f"{self.symbol} 平仓 {'✓' if ok else '✗'}")
+
+    def refresh_positions(self):
+        """以 MT5 实际持仓/挂单为准重绘（SL/TP 通过拖动线上标签设置）。"""
+        for line in self.entry_lines:
+            self.plot.removeItem(line)
+        self.entry_lines.clear()
+        show_long = self.long_only.isChecked()
+        show_short = self.short_only.isChecked()
+        try:
+            for p in self.trader.positions():
+                is_long = p.type == 0
+                if show_long and not show_short and not is_long:
+                    continue   # 只做多：跳过多空
+                if show_short and not show_long and is_long:
+                    continue   # 只做空：跳过多单
+                color = "#00ff00" if is_long else "#ff0000"
+                entry = float(p.price_open)
+                # SL 线（已设置才画）—— 红色虚线，标签可拖调整/点击取消
+                if p.sl > 0:
+                    sl = pg.InfiniteLine(angle=0, pos=p.sl, pen=pg.mkPen("#ff5252", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
+                    SLTPButton(sl, prefix="SL", profit_fn=lambda price, pp=p: self._pos_profit(pp, price),
+                               volume=p.volume, detail=True, move_line=True,
+                               on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "sl", price),
+                               on_cancel=lambda pp=p: self._cancel_sltp(pp.ticket, "sl"),
+                               position=0.975, color="#ff5252", fill="#1a1a1a",
+                               anchors=[(1, 0.5), (1, 0.5)])
+                    self.plot.addItem(sl)
+                    self.entry_lines.append(sl)
+                # TP 线（已设置才画）—— 绿色虚线
+                if p.tp > 0:
+                    tp = pg.InfiniteLine(angle=0, pos=p.tp, pen=pg.mkPen("#00e676", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
+                    SLTPButton(tp, prefix="TP", profit_fn=lambda price, pp=p: self._pos_profit(pp, price),
+                               volume=p.volume, detail=True, move_line=True,
+                               on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "tp", price),
+                               on_cancel=lambda pp=p: self._cancel_sltp(pp.ticket, "tp"),
+                               position=0.99, color="#00e676", fill="#1a1a1a",
+                               anchors=[(1, 0.5), (1, 0.5)])
+                    self.plot.addItem(tp)
+                    self.entry_lines.append(tp)
+                # 入场订单线（实线）+ 标签栏：× 手数 浮盈（可点击平仓）
+                line = pg.InfiniteLine(angle=0, pos=entry, pen=pg.mkPen(color, width=2))
+                line.label = ClickableLabel(line, text=self._order_label(p),
+                                            on_click=lambda pp=p: self._close_position_by_ticket(pp.ticket),
+                                            position=0.95, color=color, fill="#1a1a1a",
+                                            anchors=[(1, 0.5), (1, 0.5)])
+                self.plot.addItem(line)
+                self.entry_lines.append(line)
+                # SL 按钮（未设置才显示，挂在入场线上，拖动设置）
+                if p.sl <= 0:
+                    SLTPButton(line, prefix="SL",
+                               profit_fn=lambda price, pp=p: self._pos_profit(pp, price),
+                               on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "sl", price),
+                               position=0.975, color="#ff5252", fill="#1a1a1a",
+                               anchors=[(1, 0.5), (1, 0.5)])
+                # TP 按钮（未设置才显示）
+                if p.tp <= 0:
+                    SLTPButton(line, prefix="TP",
+                               profit_fn=lambda price, pp=p: self._pos_profit(pp, price),
+                               on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "tp", price),
+                               position=0.99, color="#00e676", fill="#1a1a1a",
+                               anchors=[(1, 0.5), (1, 0.5)])
+            for o in self.trader.orders():
+                is_buy = o.type % 2 == 0
+                if show_long and not show_short and not is_buy:
+                    continue   # 只做多：跳过多空
+                if show_short and not show_long and is_buy:
+                    continue   # 只做空：跳过多单
+                color = "#00ff00" if is_buy else "#ff0000"
+                line = pg.InfiniteLine(angle=0, pos=o.price_open, pen=pg.mkPen(color, width=2, style=Qt.DashLine))
+                self.plot.addItem(line)
+                self.entry_lines.append(line)
+        except Exception:
+            pass
+
+    def _order_label(self, p):
+        tk = self.manager.current_tick(self.symbol)
+        cur = (float(tk.bid) + float(tk.ask)) / 2.0 if tk else p.price_open
+        profit = self._pos_profit(p, cur)
+        return f"× {p.volume} {profit:+.2f}"
+
+    def _pos_profit(self, p, price):
+        """持仓在给定价格平仓时的盈亏。"""
+        if p.type == 0:
+            return (price - p.price_open) * p.volume * self.contract_size
+        return (p.price_open - price) * p.volume * self.contract_size
+
+    def _close_position_by_ticket(self, ticket):
+        r = self.trader.close(ticket)
+        self._msg(f"平仓 {'✓' if r.ok else '✗'} {r.retcode_text}")
+        self.refresh_positions()
+
+    def _set_sltp(self, ticket, role, price):
+        positions = {p.ticket: p for p in self.trader.positions()}
+        p = positions.get(ticket)
+        if p is None:
+            return
+        sl, tp = p.sl, p.tp
+        if role == "sl":
+            sl = price
+        else:
+            tp = price
+        r = self.trader.set_sl_tp(ticket, sl, tp)
+        self._msg(f"设{'止损' if role == 'sl' else '止盈'} {'✓' if r.ok else '✗'} {r.retcode_text}")
+        QTimer.singleShot(0, self.refresh_positions)   # 延迟重绘，避免销毁正在拖动的标签
+
+    def _cancel_sltp(self, ticket, role):
+        positions = {p.ticket: p for p in self.trader.positions()}
+        p = positions.get(ticket)
+        if p is None:
+            return
+        sl, tp = p.sl, p.tp
+        if role == "sl":
+            sl = 0.0
+        else:
+            tp = 0.0
+        r = self.trader.set_sl_tp(ticket, sl, tp)
+        self._msg(f"取消{'止损' if role == 'sl' else '止盈'} {'✓' if r.ok else '✗'} {r.retcode_text}")
+        QTimer.singleShot(0, self.refresh_positions)   # 延迟重绘，避免销毁正在点击的标签
+
+    def refresh_deals(self):
+        for item in self.deal_items:
+            self.plot.removeItem(item)
+        self.deal_items.clear()
+        try:
+            for entry, exit_ in self.manager.today_deals(self.symbol):
+                is_long = entry.type == 0
+                line_color = "#00ff00" if is_long else "#ff0000"
+                exit_color = "#90ee90" if is_long else "#ff0000"
+                ex = (entry.time_msc - SERVER_OFFSET_MS) / 1000.0
+                xx = (exit_.time_msc - SERVER_OFFSET_MS) / 1000.0
+                e_char = "▲" if is_long else "▼"
+                x_char = "▼" if is_long else "▲"
+                self._add_deal_arrow(ex, entry.price, e_char, line_color)
+                self._add_deal_arrow(xx, exit_.price, x_char, exit_color)
+                line = self.plot.plot([ex, xx], [entry.price, exit_.price],
+                                      pen=pg.mkPen(line_color, width=1, style=Qt.DashLine))
+                self.deal_items.append(line)
+        except Exception:
+            pass
+
+    def _add_deal_arrow(self, x, y, char, color):
+        t = pg.TextItem(char, color=color, anchor=(0.5, 0.5))
+        t.setPos(x, y)
+        self.plot.addItem(t)
+        self.deal_items.append(t)
+
+    def refresh_day_separators(self):
+        for line in self.separator_lines:
+            self.plot.removeItem(line)
+        self.separator_lines.clear()
+        if self.times_msc is None or len(self.times_msc) < 2:
+            return
+        first_date = datetime.fromtimestamp(int(self.times_msc[0]) / 1000.0, tz=timezone.utc).date()
+        last_date = datetime.fromtimestamp(int(self.times_msc[-1]) / 1000.0, tz=timezone.utc).date()
+        d = first_date + timedelta(days=1)
+        while d <= last_date:
+            x = datetime(d.year, d.month, d.day, tzinfo=timezone(timedelta(hours=2))).timestamp()
+            line = pg.InfiniteLine(angle=90, pos=x, pen=pg.mkPen("#999999", width=2, style=Qt.DashLine))
+            self.plot.addItem(line, ignoreBounds=True)
+            self.separator_lines.append(line)
+            d += timedelta(days=1)
+
+    def refresh_alerts(self):
+        for line in self.alert_lines:
+            self.plot.removeItem(line)
+        self.alert_lines.clear()
+        if self.get_alerts is None:
+            return
+        try:
+            for a in self.get_alerts():
+                if a["symbol"] == self.symbol and a["active"]:
+                    direction = "↑" if a["above"] else "↓"
+                    line = pg.InfiniteLine(angle=0, pos=a["price"],
+                                           pen=pg.mkPen("#ff9800", width=2, style=Qt.DashLine),
+                                           label=f"预警{direction} {a['price']:.2f}",
+                                           labelOpts={"position": 0.99, "color": "#ff9800",
+                                                      "fill": "#1a1a1a", "movable": False})
+                    self.plot.addItem(line, ignoreBounds=True)
+                    self.alert_lines.append(line)
+        except Exception:
+            pass
+
+    def _show_context_menu(self, pos):
+        if getattr(self.vb, "_suppress_context", False):
+            self.vb._suppress_context = False   # 矩形菜单已弹出，跳过挂单菜单
+            return
+        vb = self.plot.getPlotItem().vb
+        scene_pos = self.plot.mapToScene(pos)
+        price = float(vb.mapSceneToView(scene_pos).y())
+        tk = self.manager.current_tick(self.symbol)
+        current = (float(tk.bid) + float(tk.ask)) / 2.0 if tk else price
+        above = price > current
+        direction = "做空" if above else "做多"
+        menu = QMenu(self.plot)
+        act_order = menu.addAction(f"挂单 {direction} @ {price:.2f}")
+        act_alert = menu.addAction(f"预警 {'上方' if above else '下方'} @ {price:.2f}")
+        chosen = menu.exec(self.plot.viewport().mapToGlobal(pos))
+        if chosen == act_order:
+            if above:
+                r = self.trader.sell_limit(self._volume(), price, comment="ctx_sell_limit")
+                self._msg(f"卖出限价 @ {price:.2f} {'✓' if r.ok else '✗'} {r.retcode_text}")
+            else:
+                r = self.trader.buy_limit(self._volume(), price, comment="ctx_buy_limit")
+                self._msg(f"买入限价 @ {price:.2f} {'✓' if r.ok else '✗'} {r.retcode_text}")
+        elif chosen == act_alert:
+            if self.add_alert:
+                self.add_alert(self.symbol, price, above)
+                self.refresh_alerts()
+                self._msg(f"已设预警 {'上方' if above else '下方'} @ {price:.2f}")
+
+
+class ReplayChartWindow(QMdiSubWindow):
+    """回放图表：与正常图表同一套交互，高亮边框。"""
+
+    def __init__(self, engine):
+        super().__init__()
+        self.engine = engine
+        self.setWindowTitle(f"【模拟】回放 {engine.symbol}")
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.resize(780, 420)
+        self.setStyleSheet("QMdiSubWindow { border: 2px solid #ff9800; }")
+        axis = DragZoomDateAxis(orientation="bottom", utcOffset=2 * 3600)
+        y_axis = DragZoomPriceAxis(orientation="right")
+        self.vb = DrawViewBox(symbol=engine.symbol)
+        self.plot = pg.PlotWidget(plotItem=pg.PlotItem(axisItems={"bottom": axis, "right": y_axis}, viewBox=self.vb))
+        self.plot.showGrid(x=True, y=True, alpha=0.3)
+        self.plot.setLabel("right", "价格")
+        self.plot.setLabel("bottom", "时间")
+        self.plot.getPlotItem().showAxis("right")
+        self.plot.getPlotItem().hideAxis("left")
+        # 顶部左上角控制条（与正常窗口统一）：手数 + ×2 + /2 + 只做多/只做空
+        container = QWidget()
+        container_lay = QVBoxLayout(container)
+        container_lay.setContentsMargins(0, 0, 0, 0)
+        container_lay.setSpacing(0)
+        strip = QWidget()
+        strip_lay = QHBoxLayout(strip)
+        strip_lay.setContentsMargins(4, 2, 4, 2)
+        strip_lay.setSpacing(6)
+        strip_lay.addWidget(QLabel("手数"))
+        self.volume_spin = QDoubleSpinBox()
+        self.volume_spin.setRange(0.01, 100.0)
+        self.volume_spin.setDecimals(2)
+        self.volume_spin.setSingleStep(0.01)
+        self.volume_spin.setValue(DEFAULT_VOLUME)
+        self.volume_spin.setFixedWidth(80)
+        strip_lay.addWidget(self.volume_spin)
+        self.double_btn = QPushButton("×2")
+        self.double_btn.setFixedWidth(38)
+        self.double_btn.clicked.connect(self._double_volume)
+        strip_lay.addWidget(self.double_btn)
+        self.half_btn = QPushButton("/2")
+        self.half_btn.setFixedWidth(38)
+        self.half_btn.clicked.connect(self._half_volume)
+        strip_lay.addWidget(self.half_btn)
+        self.long_only = QCheckBox("只做多")
+        self.long_only.toggled.connect(self._on_filter_changed)
+        strip_lay.addWidget(self.long_only)
+        self.short_only = QCheckBox("只做空")
+        self.short_only.toggled.connect(self._on_filter_changed)
+        strip_lay.addWidget(self.short_only)
+        self.rect_btn = QPushButton("画矩形")
+        self.rect_btn.setCheckable(True)
+        self.rect_btn.toggled.connect(self._toggle_rect_mode)
+        strip_lay.addWidget(self.rect_btn)
+        self.density_cb = QCheckBox("活跃度")
+        self.density_cb.toggled.connect(self._toggle_density)
+        strip_lay.addWidget(self.density_cb)
+        strip_lay.addStretch(1)
+        container_lay.addWidget(strip)
+        container_lay.addWidget(self.plot)
+        self.setWidget(container)
+        self.full_x = (engine.times_msc - SERVER_OFFSET_MS) / 1000.0
+        self.full_y = (engine.bids + engine.asks) / 2.0
+        self.curve = self.plot.plot(self.full_x, self.full_y, pen=pg.mkPen("#4da6ff", width=1))
+        self.curve.setDownsampling(auto=True, method="peak")
+        self.curve.setClipToView(True)
+        # 遮罩：覆盖"未来"（当前时刻之后），随回放逐步揭开；只遮行情，不遮水平线
+        self.mask = pg.LinearRegionItem(
+            values=[float(self.full_x[0]), float(self.full_x[-1])],
+            orientation="vertical", brush=pg.mkBrush("#000000"), pen=pg.mkPen(None), movable=False,
+        )
+        self.mask.setZValue(1)
+        self.plot.addItem(self.mask, ignoreBounds=True)
+        self.cursor = pg.InfiniteLine(angle=90, pen=pg.mkPen("#ffeb3b", width=1))
+        self.cursor.setZValue(2)
+        self.plot.addItem(self.cursor, ignoreBounds=True)
+        self.price_line = pg.InfiniteLine(angle=0, pen=pg.mkPen("#ffff00", width=2))
+        self.price_line.setZValue(2)
+        self.plot.addItem(self.price_line, ignoreBounds=True)
+        self.v_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#808080", style=Qt.DashLine))
+        self.h_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#808080", style=Qt.DashLine))
+        self.v_line.setZValue(2)
+        self.h_line.setZValue(2)
+        self.v_line.setVisible(False)
+        self.h_line.setVisible(False)
+        self.plot.addItem(self.v_line, ignoreBounds=True)
+        self.plot.addItem(self.h_line, ignoreBounds=True)
+        self.cross_label = pg.TextItem("", color="#e0e0e0", fill="#1a1a1a", anchor=(0, 0))
+        self.cross_label.setZValue(2)
+        self.cross_label.setVisible(False)
+        self.plot.addItem(self.cross_label, ignoreBounds=True)
+        self.proxy = pg.SignalProxy(self.plot.scene().sigMouseMoved, rateLimit=60, slot=self._on_mouse_moved)
+        self.plot.getPlotItem().vb.setMenuEnabled(False)
+        self.plot.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.plot.customContextMenuRequested.connect(self._show_context_menu)
+        self.pos_lines = []
+        self._marker_signature = None
+        self._density_bars = None
+        self._density_centers = None
+        self._density_norm = None
+        self._density_width = 5.0
+        self._density_edges = None
+        self._density_full_counts = None
+        self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_density_range_changed)
+        self.refresh()
+
+    def _on_mouse_moved(self, evt):
+        pos = evt[0]
+        vb = self.plot.getPlotItem().vb
+        if vb.sceneBoundingRect().contains(pos):
+            mouse = vb.mapSceneToView(pos)
+            self.v_line.setPos(mouse.x())
+            self.h_line.setPos(mouse.y())
+            self.v_line.setVisible(True)
+            self.h_line.setVisible(True)
+            t = datetime.fromtimestamp(mouse.x(), tz=timezone(timedelta(hours=2)))
+            self.cross_label.setText(f"{mouse.y():.2f}  {t.strftime('%H:%M:%S')}")
+            self.cross_label.setPos(mouse.x(), mouse.y())
+            self.cross_label.setVisible(True)
+        else:
+            self.v_line.setVisible(False)
+            self.h_line.setVisible(False)
+            self.cross_label.setVisible(False)
+
+    def _double_volume(self):
+        self.volume_spin.setValue(self.volume_spin.value() * 2)
+
+    def _half_volume(self):
+        self.volume_spin.setValue(self.volume_spin.value() / 2)
+
+    def _toggle_rect_mode(self, enabled):
+        self.vb.set_draw_mode(enabled)
+
+    def _toggle_density(self, enabled):
+        if enabled:
+            self._compute_density_data()
+            self._refresh_density_bars()
+        else:
+            self._remove_density_bars()
+
+    def _on_density_range_changed(self, *args):
+        if not getattr(self, "_density_pending", False):
+            self._density_pending = True
+            QTimer.singleShot(0, self._flush_density)
+
+    def _flush_density(self):
+        self._density_pending = False
+        try:
+            if not self.density_cb.isChecked():
+                return
+            yr = self.plot.getPlotItem().vb.viewRange()[1]
+            if self._density_bars is not None and (float(yr[0]), float(yr[1])) == getattr(self, "_density_last_y", None):
+                return   # 只有 y 范围没变（横向拖动）就无需重建
+            self._refresh_density_bars()
+        except Exception as e:
+            print(f"[density] {e}")
+
+    def _compute_density_data(self):
+        # 回放不能提前泄露未来：全天 5 秒分桶只预计算总量，
+        # 真正显示时在 _replay_density_seen() 里按 engine.idx 截断到"已回放"的位置
+        self._density_edges = None
+        self._density_full_counts = None
+        self._density_centers = None
+        self._density_norm = None
+        fx = self.full_x
+        if fx is None or len(fx) < 2:
+            return
+        tmin, tmax = float(fx[0]), float(fx[-1])
+        if tmax <= tmin:
+            return
+        start = np.floor(tmin / 5.0) * 5.0
+        end = np.ceil(tmax / 5.0) * 5.0
+        bins = np.arange(start, end + 5.0, 5.0)
+        if len(bins) < 2:
+            return
+        counts, edges = np.histogram(fx, bins=bins)
+        self._density_edges = edges
+        self._density_full_counts = counts
+        self._density_width = 5.0
+
+    def _replay_density_seen(self):
+        """只取已回放到的 tick 为止的桶计数（不泄露未来活跃度）。"""
+        edges = getattr(self, "_density_edges", None)
+        full = getattr(self, "_density_full_counts", None)
+        if edges is None or full is None:
+            return None, None
+        k = int(self.engine.idx) + 1
+        if k <= 0 or len(self.full_x) == 0:
+            return None, None
+        k = min(k, len(self.full_x))
+        t_cur = float(self.full_x[k - 1])
+        b = int(np.searchsorted(edges, t_cur, side="right") - 1)
+        b = max(0, min(b, len(full) - 1))
+        seen = np.zeros(b + 1, dtype=np.float64)
+        if b > 0:
+            seen[:b] = full[:b]
+        prev = float(full[:b].sum()) if b > 0 else 0.0
+        seen[b] = max(k - prev, 0.0)
+        mx = float(seen.max())
+        if mx <= 0:
+            return None, None
+        centers = (edges[:b + 2][:-1] + edges[:b + 2][1:]) / 2.0
+        return centers[:b + 1], seen / mx
+
+    def _refresh_density_bars(self):
+        if not self.density_cb.isChecked():
+            return
+        centers, norm = self._replay_density_seen()
+        if centers is None or len(centers) == 0:
+            self._remove_density_bars()
+            return
+        vb = self.plot.getPlotItem().vb
+        xr = vb.viewRange()[0]
+        i0 = int(np.searchsorted(centers, xr[0], side="left"))
+        i1 = int(np.searchsorted(centers, xr[1], side="right"))
+        if i1 > i0:
+            centers = centers[i0:i1]
+            norm = norm[i0:i1]
+        ymin, ymax = vb.viewRange()[1]
+        view_h = max(ymax - ymin, 1e-9)
+        heights = norm * view_h * 0.25
+        baseline = ymin   # 始终锚定在窗口底部，向上延伸
+        # 必须整件重建而不是 setOpts：pyqtgraph 的 setOpts 先改数据再 prepareGeometryChange，
+        # Qt 场景只失效新包围盒，旧位置的像素不会重绘 -> 拖动后留下残影/柱子被剔除
+        self._remove_density_bars()
+        self._density_bars = pg.BarGraphItem(
+            x=centers, height=heights, width=self._density_width, y0=baseline,
+            brush=pg.mkBrush(255, 152, 0, 50), pen=pg.mkPen(None),
+        )
+        self._density_bars.setZValue(0.5)   # 在价格路径(0)之上、遮罩(1)之下，始终可见
+        self.plot.addItem(self._density_bars, ignoreBounds=True)
+        self._density_last_y = (float(ymin), float(ymax))
+
+    def _remove_density_bars(self):
+        if hasattr(self, "_density_bars") and self._density_bars is not None:
+            self.plot.removeItem(self._density_bars)
+            self._density_bars = None
+        self._density_last_y = None
+
+    def _on_filter_changed(self):
+        self._marker_signature = None   # 强制重建标记，应用过滤
+        self.refresh()
+
+    def _set_sltp(self, ticket, role, price):
+        mid = self.engine.current_mid()
+        ok = False
+        for p in self.engine.account.positions:
+            if p.ticket != ticket:
+                continue
+            # 校验方向：止盈止损必须在现价的正确一侧
+            if role == "sl":
+                invalid = (p.is_long and price >= mid) or ((not p.is_long) and price <= mid)
+            else:
+                invalid = (p.is_long and price <= mid) or ((not p.is_long) and price >= mid)
+            if not invalid:
+                sl, tp = p.sl, p.tp
+                if role == "sl":
+                    sl = price
+                else:
+                    tp = price
+                self.engine.add_action({"type": "set_sl_tp", "ticket": ticket, "sl": sl, "tp": tp})
+                ok = True
+            break
+        self._marker_signature = None
+        QTimer.singleShot(0, self.refresh)   # 无论成败都重绘（失败时回退到原值）
+        if not ok:
+            QApplication.beep()   # 不成立报个信号
+
+    def _cancel_sltp(self, ticket, role):
+        for p in self.engine.account.positions:
+            if p.ticket == ticket:
+                sl, tp = p.sl, p.tp
+                if role == "sl":
+                    sl = 0.0
+                else:
+                    tp = 0.0
+                self.engine.add_action({"type": "set_sl_tp", "ticket": ticket, "sl": sl, "tp": tp})
+                break
+        self._marker_signature = None
+        QTimer.singleShot(0, self.refresh)   # 延迟重绘，避免销毁正在点击的标签
+
+    def _close_position(self, ticket):
+        self.engine.add_action({"type": "close_ticket", "ticket": ticket})
+        self._marker_signature = None
+        QTimer.singleShot(0, self.refresh)
+
+    def _show_context_menu(self, pos):
+        if getattr(self.vb, "_suppress_context", False):
+            self.vb._suppress_context = False   # 矩形菜单已弹出，跳过挂单菜单
+            return
+        vb = self.plot.getPlotItem().vb
+        scene_pos = self.plot.mapToScene(pos)
+        price = float(vb.mapSceneToView(scene_pos).y())
+        current = self.engine.current_mid()
+        above = price > current
+        direction = "做空" if above else "做多"
+        menu = QMenu(self.plot)
+        act_order = menu.addAction(f"挂单 {direction} @ {price:.2f}")
+        chosen = menu.exec(self.plot.viewport().mapToGlobal(pos))
+        if chosen == act_order:
+            vol = self.volume_spin.value()
+            if above:
+                self.engine.add_action({"type": "sell_limit", "volume": vol, "price": price})
+            else:
+                self.engine.add_action({"type": "buy_limit", "volume": vol, "price": price})
+            self._marker_signature = None
+            QTimer.singleShot(0, self.refresh)
+
+    def _marker_sig(self, acc):
+        sig = []
+        for p in acc.positions:
+            sig.append(("p", p.ticket, round(p.price_open, 6), p.sl, p.tp))
+        for o in acc.orders:
+            sig.append(("o", o.ticket, round(o.price, 6), o.sl, o.tp))
+        sig.append(("d", len(acc.deals)))
+        return tuple(sig)
+
+    def refresh(self):
+        eng = self.engine
+        if eng.n == 0:
+            return
+        idx = eng.idx
+        current_x = (int(eng.times_msc[idx]) - SERVER_OFFSET_MS) / 1000.0
+        # 遮罩覆盖 [当前时刻, 结束]，随回放逐步揭开（曲线本身不再重画）
+        self.mask.setRegion([current_x, float(self.full_x[-1])])
+        self.cursor.setPos(current_x)
+        mid = eng.current_mid()
+        self.price_line.setPos(mid)
+        acc = eng.account
+        sig = self._marker_sig(acc)
+        if sig != self._marker_signature:   # 只在持仓/挂单/成交变化时重建标记
+            self._marker_signature = sig
+            self._rebuild_markers(acc)
+        if self.density_cb.isChecked():
+            self._refresh_density_bars()   # 活跃度也只画到当前回放位置
+        self.plot.setTitle(f"{eng.symbol} 回放  {idx + 1}/{eng.n} tick  价格 {mid:.2f}")
+
+    def _rebuild_markers(self, acc):
+        for l in self.pos_lines:
+            self.plot.removeItem(l)
+        self.pos_lines.clear()
+        show_long = self.long_only.isChecked()
+        show_short = self.short_only.isChecked()
+        mid = self.engine.current_mid()
+        cs = acc.contract_size
+        for p in acc.positions:
+            if show_long and not show_short and not p.is_long:
+                continue   # 只做多：跳过多空
+            if show_short and not show_long and p.is_long:
+                continue   # 只做空：跳过多单
+            color = "#00ff00" if p.is_long else "#ff0000"
+            # SL 线（已设置才画）+ 可拖标签
+            if p.sl > 0:
+                sl = pg.InfiniteLine(angle=0, pos=p.sl, pen=pg.mkPen("#ff5252", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
+                SLTPButton(sl, prefix="SL", profit_fn=lambda price, pp=p, ccs=cs: pp.floating_profit(price, ccs),
+                           volume=p.volume, detail=True, move_line=True,
+                           on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "sl", price),
+                           on_cancel=lambda pp=p: self._cancel_sltp(pp.ticket, "sl"),
+                           position=0.975, color="#ff5252", fill="#1a1a1a",
+                           anchors=[(1, 0.5), (1, 0.5)])
+                sl.setZValue(2)
+                self.plot.addItem(sl, ignoreBounds=True)
+                self.pos_lines.append(sl)
+            # TP 线（已设置才画）+ 可拖标签
+            if p.tp > 0:
+                tp = pg.InfiniteLine(angle=0, pos=p.tp, pen=pg.mkPen("#00e676", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
+                SLTPButton(tp, prefix="TP", profit_fn=lambda price, pp=p, ccs=cs: pp.floating_profit(price, ccs),
+                           volume=p.volume, detail=True, move_line=True,
+                           on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "tp", price),
+                           on_cancel=lambda pp=p: self._cancel_sltp(pp.ticket, "tp"),
+                           position=0.99, color="#00e676", fill="#1a1a1a",
+                           anchors=[(1, 0.5), (1, 0.5)])
+                tp.setZValue(2)
+                self.plot.addItem(tp, ignoreBounds=True)
+                self.pos_lines.append(tp)
+            # 入场线 + 可点击标签：× 手数 浮盈（点击平仓）
+            line = pg.InfiniteLine(angle=0, pos=p.price_open, pen=pg.mkPen(color, width=2))
+            line.label = ClickableLabel(line, text=f"× {p.volume} {p.floating_profit(mid, cs):+.2f}",
+                                        on_click=lambda pp=p: self._close_position(pp.ticket),
+                                        position=0.95, color=color, fill="#1a1a1a",
+                                        anchors=[(1, 0.5), (1, 0.5)])
+            line.setZValue(2)
+            self.plot.addItem(line, ignoreBounds=True)
+            self.pos_lines.append(line)
+            # SL 按钮（未设置才显示，拖动设置）
+            if p.sl <= 0:
+                SLTPButton(line, prefix="SL",
+                           profit_fn=lambda price, pp=p, ccs=cs: pp.floating_profit(price, ccs),
+                           on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "sl", price),
+                           position=0.975, color="#ff5252", fill="#1a1a1a",
+                           anchors=[(1, 0.5), (1, 0.5)])
+            # TP 按钮（未设置才显示，拖动设置）
+            if p.tp <= 0:
+                SLTPButton(line, prefix="TP",
+                           profit_fn=lambda price, pp=p, ccs=cs: pp.floating_profit(price, ccs),
+                           on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "tp", price),
+                           position=0.99, color="#00e676", fill="#1a1a1a",
+                           anchors=[(1, 0.5), (1, 0.5)])
+        for o in acc.orders:
+            if show_long and not show_short and not o.is_buy:
+                continue   # 只做多：跳过多空
+            if show_short and not show_long and o.is_buy:
+                continue   # 只做空：跳过多单
+            color = "#00ff00" if o.is_buy else "#ff0000"
+            line = pg.InfiniteLine(angle=0, pos=o.price, pen=pg.mkPen(color, width=2, style=Qt.DashLine))
+            line.setZValue(2)
+            self.plot.addItem(line, ignoreBounds=True)
+            self.pos_lines.append(line)
+        for p, exit_price, profit, close_time in acc.deals:
+            is_long = p.is_long
+            color = "#00ff00" if is_long else "#ff0000"
+            exit_color = "#90ee90" if is_long else "#ff0000"
+            ex = (p.time_open - SERVER_OFFSET_MS) / 1000.0
+            xx = (close_time - SERVER_OFFSET_MS) / 1000.0
+            e_char = "▲" if is_long else "▼"
+            x_char = "▼" if is_long else "▲"
+            t1 = pg.TextItem(e_char, color=color, anchor=(0.5, 0.5))
+            t1.setZValue(2)
+            t1.setPos(ex, p.price_open)
+            self.plot.addItem(t1, ignoreBounds=True)
+            self.pos_lines.append(t1)
+            t2 = pg.TextItem(x_char, color=exit_color, anchor=(0.5, 0.5))
+            t2.setZValue(2)
+            t2.setPos(xx, exit_price)
+            self.plot.addItem(t2, ignoreBounds=True)
+            self.pos_lines.append(t2)
+            line = self.plot.plot([ex, xx], [p.price_open, exit_price],
+                                  pen=pg.mkPen(color, width=1, style=Qt.DashLine))
+            self.pos_lines.append(line)
+
+
+class MainWindow(QMainWindow):
+    TYPE_TEXT = {0: "多", 1: "空", 2: "买限价", 3: "卖限价", 4: "买止损", 5: "卖止损"}
+
+    def __init__(self):
+        super().__init__()
+        self.manager = SymbolManager()
+        self.trader = Trader(symbol="XAUUSD")
+        self.charts = {}
+        self.alerts = []
+        self.favorites = []
+        self.list_mode = "fav"   # 侧栏列表当前显示：收藏/搜索
+        self.replay_engine = None
+        self.replay_chart = None
+        self.replay_playing = False
+        self.simulation_mode = False
+        self.last_chart = None
+        self.setWindowTitle("PC 看图软件 — 纯价格路径")
+        self.resize(1100, 620)
+
+        self.mdi = QMdiArea()
+        self.setCentralWidget(self.mdi)
+        self.mdi.subWindowActivated.connect(self._on_sub_activated)
+        self._build_menu()
+        self._build_toolbar()
+        self._build_sidebar()
+        self._build_positions_panel()
+
+        self.status_timer = QTimer(self)
+        self.status_timer.timeout.connect(self._refresh_status)
+        self.status_timer.start(STATUS_MS)
+        self._refresh_status()
+        self._build_shortcuts()
+        self.restore_layout()
+        self._refresh_replay_symbols()
+
+        self.pos_panel_timer = QTimer(self)
+        self.pos_panel_timer.timeout.connect(self._refresh_panels)
+        self.pos_panel_timer.start(1000)
+        self._refresh_panels()
+
+        self.alert_timer = QTimer(self)
+        self.alert_timer.timeout.connect(self.check_alerts)
+        self.alert_timer.start(1000)
+
+        self.replay_timer = QTimer(self)
+        self.replay_timer.timeout.connect(self._replay_tick)
+
+    # ---------- 题头 ----------
+    def _build_toolbar(self):
+        tb = QToolBar("状态", self)
+        tb.setObjectName("main_toolbar")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+        self.status_label = QLabel("")
+        tb.addWidget(self.status_label)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
+        self.connect_btn = QPushButton("连接")
+        self.connect_btn.clicked.connect(self._toggle_connect)
+        tb.addWidget(self.connect_btn)
+
+    def _toggle_connect(self):
+        if self.manager.connected:
+            self.manager.disconnect()
+        else:
+            self.manager.connect()
+        self._refresh_status()
+        self._update_connect_btn()
+        self._refresh_panels()
+
+    def _update_connect_btn(self):
+        self.connect_btn.setText("断开" if self.manager.connected else "连接")
+
+    def _ensure_connected(self):
+        if not self.manager.connected:
+            self.manager.connect()
+            self._update_connect_btn()
+        return self.manager.connected
+
+    def _refresh_status(self):
+        acc = self.manager.account()
+        if acc is not None:
+            self.status_label.setText(f"账户 {acc.login}  连接 ✓")
+        else:
+            self.status_label.setText("未连接 MT5（请确认终端已登录）")
+
+    def _refresh_panels(self):
+        self.refresh_positions_panel()
+        self.refresh_history_panel()
+        self._update_equity_curve()
+
+    def _notify(self, msg):
+        self.statusBar().showMessage(msg, 5000)
+        self._refresh_panels()
+
+    # ---------- 菜单栏 ----------
+    def _build_menu(self):
+        mb = QMenuBar(self)
+        self.setMenuBar(mb)
+        m_file = mb.addMenu("文件")
+        m_file.addAction("退出", self.close)
+        m_insert = mb.addMenu("插入")
+        m_insert.addAction("搜索品种", lambda: self.search.setFocus())
+        m_win = mb.addMenu("窗口")
+        m_win.addAction("平铺", self.mdi.tileSubWindows)
+        m_win.addAction("级联", self.mdi.cascadeSubWindows)
+        m_pers = mb.addMenu("个性化")
+        m_pers.addAction("自动缩放(全图)", self._view_all)
+
+    def _view_all(self):
+        cw = self._active_chart()
+        if cw:
+            cw.plot.getPlotItem().autoRange()
+
+    # ---------- 快捷键 ----------
+    def _build_shortcuts(self):
+        self._sc_long = QShortcut(QKeySequence("W"), self)
+        self._sc_long.setContext(Qt.ApplicationShortcut)
+        self._sc_long.activated.connect(self._on_long)
+        self._sc_short = QShortcut(QKeySequence("S"), self)
+        self._sc_short.setContext(Qt.ApplicationShortcut)
+        self._sc_short.activated.connect(self._on_short)
+        self._sc_close = QShortcut(QKeySequence(Qt.Key_Space), self)
+        self._sc_close.setContext(Qt.ApplicationShortcut)
+        self._sc_close.activated.connect(self._on_close)
+
+    def _text_input_focused(self):
+        w = QApplication.focusWidget()
+        return w is not None and isinstance(w, (QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox))
+
+    def _on_sub_activated(self, sw):
+        if isinstance(sw, ChartWindow):
+            self.last_chart = sw
+
+    def _active_chart(self):
+        sw = self.mdi.activeSubWindow()
+        if isinstance(sw, ChartWindow):
+            return sw
+        return self.last_chart
+
+    def _on_long(self):
+        if self._text_input_focused():
+            return
+        if self.simulation_mode:
+            self._replay_order("buy")
+            return
+        cw = self._active_chart()
+        if cw:
+            cw.execute_long()
+
+    def _on_short(self):
+        if self._text_input_focused():
+            return
+        if self.simulation_mode:
+            self._replay_order("sell")
+            return
+        cw = self._active_chart()
+        if cw:
+            cw.execute_short()
+
+    def _on_close(self):
+        if self._text_input_focused():
+            return
+        if self.simulation_mode:
+            self._replay_order("close")
+            return
+        cw = self._active_chart()
+        if cw:
+            cw.close_position()
+
+    # ---------- 左侧品种 ----------
+    def _build_sidebar(self):
+        dock = QDockWidget("交易品种", self)
+        dock.setObjectName("symbols_dock")
+        dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        lay.setContentsMargins(0, 0, 0, 0)
+        search_w = QWidget()
+        search_lay = QVBoxLayout(search_w)
+        search_lay.setContentsMargins(4, 4, 4, 4)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索品种…（回车）")
+        self.search.returnPressed.connect(self._on_search)
+        self.search.textChanged.connect(self._on_search_text_changed)
+        search_lay.addWidget(self.search)
+        self.listbox = QListWidget()
+        self.listbox.itemDoubleClicked.connect(self._on_open)
+        self.listbox.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.listbox.customContextMenuRequested.connect(self._list_context_menu)
+        search_lay.addWidget(self.listbox)
+        lay.addWidget(search_w, 1)
+        # 资金曲线副图（可切换：模拟回测 / 当天真实账户）
+        self.equity_mode = QComboBox()
+        self.equity_mode.addItem("模拟", "sim")
+        self.equity_mode.addItem("当天", "today")
+        self.equity_mode.currentIndexChanged.connect(self._on_equity_mode_changed)
+        lay.addWidget(self.equity_mode)
+        eq_axis = pg.DateAxisItem(orientation="bottom", utcOffset=2 * 3600)
+        self.equity_plot = pg.PlotWidget(axisItems={"bottom": eq_axis})
+        self.equity_plot.setBackground("#0d0d0d")
+        self.equity_plot.setLabel("left", "净值")
+        self.equity_plot.setLabel("bottom", "时间")
+        self.equity_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.equity_plot.setMinimumHeight(150)
+        self.equity_curve = self.equity_plot.plot([], [], pen=pg.mkPen("#00e676", width=1))
+        self.equity_plot.getPlotItem().vb.enableAutoRange(axis="xy", enable=True)
+        lay.addWidget(self.equity_plot)
+        dock.setWidget(container)
+        self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+
+    def _on_search_text_changed(self, text):
+        if not text.strip():
+            self._show_favorites()
+
+    def _on_search(self):
+        kw = self.search.text().strip()
+        if not kw:
+            self._show_favorites()
+            return
+        if not self._ensure_connected():
+            self.statusBar().showMessage("连接 MT5 失败", 3000)
+            return
+        self.list_mode = "search"
+        self.listbox.clear()
+        self.listbox.addItems(self.manager.search_symbols(kw))
+
+    def _show_favorites(self):
+        self.list_mode = "fav"
+        self._refresh_fav_list()
+
+    def _add_favorite(self, symbol):
+        if symbol and symbol not in self.favorites:
+            self.favorites.append(symbol)
+            self._refresh_fav_list()
+            self._refresh_replay_symbols()
+
+    def _remove_favorite(self, symbol):
+        if symbol in self.favorites:
+            self.favorites.remove(symbol)
+            self._refresh_fav_list()
+            self._refresh_replay_symbols()
+
+    def _refresh_fav_list(self):
+        if self.list_mode != "fav":
+            return
+        self.listbox.clear()
+        for sym in self.favorites:
+            self.listbox.addItem(f"★ {sym}")
+
+    def _refresh_replay_symbols(self):
+        cur = self.replay_symbol.currentText()
+        self.replay_symbol.clear()
+        self.replay_symbol.addItems(self.favorites)
+        if cur in self.favorites:
+            self.replay_symbol.setCurrentText(cur)
+        elif self.favorites:
+            self.replay_symbol.setCurrentIndex(0)
+
+    def _item_symbol(self, item):
+        return item.text().lstrip("★ ").strip()
+
+    def _list_context_menu(self, pos):
+        item = self.listbox.itemAt(pos)
+        if item is None:
+            return
+        symbol = self._item_symbol(item)
+        menu = QMenu(self.listbox)
+        if self.list_mode == "fav":
+            act = menu.addAction(f"移除收藏 {symbol}")
+        else:
+            act = menu.addAction(f"加入收藏 {symbol}")
+        chosen = menu.exec(self.listbox.viewport().mapToGlobal(pos))
+        if chosen == act:
+            if self.list_mode == "fav":
+                self._remove_favorite(symbol)
+            else:
+                self._add_favorite(symbol)
+
+    def _on_open(self, item):
+        self._open_symbol(self._item_symbol(item))
+
+    def _open_symbol(self, symbol):
+        if not self._ensure_connected():
+            self.statusBar().showMessage("连接 MT5 失败", 3000)
+            return
+        if symbol in self.charts:
+            self.charts[symbol].showNormal()
+            self.charts[symbol].raise_()
+            return
+        cw = ChartWindow(self.manager, symbol,
+                         notify=self._notify,
+                         add_alert=self.add_alert,
+                         get_alerts=lambda: self.alerts)
+        cw.destroyed.connect(lambda *args, sym=symbol: self.charts.pop(sym, None))
+        self.mdi.addSubWindow(cw)
+        cw.show()
+        self.charts[symbol] = cw
+
+    # ---------- 布局缓存 ----------
+    def save_layout(self):
+        charts_geo = {}
+        for s, c in list(self.charts.items()):
+            try:
+                charts_geo[s] = [c.x(), c.y(), c.width(), c.height()]
+            except RuntimeError:
+                pass   # 已删除的窗口对象，跳过
+        state = {
+            "geometry": [self.x(), self.y(), self.width(), self.height()],
+            "maximized": self.isMaximized(),
+            "symbols": [s for s in self.charts.keys() if s in charts_geo],
+            "charts": charts_geo,
+            "favorites": self.favorites,
+            "dock_state": bytes(self.saveState()).hex(),
+        }
+        try:
+            with open(LAYOUT_FILE, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def restore_layout(self):
+        if not os.path.exists(LAYOUT_FILE):
+            return
+        try:
+            with open(LAYOUT_FILE, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            g = state.get("geometry")
+            if g and len(g) == 4 and not state.get("maximized"):
+                self.setGeometry(g[0], g[1], g[2], g[3])
+            if state.get("maximized"):
+                self.showMaximized()
+            self.favorites = state.get("favorites", [])
+            for sym in state.get("symbols", []):
+                self._open_symbol(sym)
+            for sym, g in state.get("charts", {}).items():
+                if sym in self.charts and len(g) == 4:
+                    self.charts[sym].setGeometry(g[0], g[1], g[2], g[3])
+            dock_hex = state.get("dock_state")
+            if dock_hex:
+                self.restoreState(QByteArray(bytes.fromhex(dock_hex)))
+        except Exception:
+            pass
+        self._refresh_fav_list()
+
+    def closeEvent(self, event):
+        self.save_layout()
+        self.manager.disconnect()
+        super().closeEvent(event)
+
+    # ---------- 订单面板 ----------
+    def _build_positions_panel(self):
+        dock = QDockWidget("订单", self)
+        dock.setObjectName("orders_dock")
+        dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        self.tabs = QTabWidget()
+        self.pos_table = QTableWidget(0, 9)
+        self.pos_table.setHorizontalHeaderLabels(["品种", "类型", "手数", "开仓价", "现价", "盈亏", "SL", "TP", ""])
+        header = self.pos_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Stretch)
+        header.setSectionResizeMode(8, QHeaderView.Fixed)
+        self.pos_table.setColumnWidth(8, 34)
+        self.pos_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.pos_table.verticalHeader().setVisible(False)
+        self.tabs.addTab(self.pos_table, "当前")
+
+        hist_w = QWidget()
+        hist_lay = QVBoxLayout(hist_w)
+        hist_lay.setContentsMargins(0, 0, 0, 0)
+        self.history_table = QTableWidget(0, 8)
+        self.history_table.setHorizontalHeaderLabels(["品种", "方向", "手数", "入场价", "离场价", "盈亏", "入场时间", "离场时间"])
+        hh = self.history_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Stretch)
+        self.history_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.history_table.verticalHeader().setVisible(False)
+        self.history_summary = QLabel("")
+        hist_lay.addWidget(self.history_table)
+        hist_lay.addWidget(self.history_summary)
+        self.tabs.addTab(hist_w, "历史")
+
+        alert_w = QWidget()
+        alert_lay = QVBoxLayout(alert_w)
+        alert_lay.setContentsMargins(0, 0, 0, 0)
+        self.alert_table = QTableWidget(0, 4)
+        self.alert_table.setHorizontalHeaderLabels(["品种", "方向", "价格", ""])
+        ah = self.alert_table.horizontalHeader()
+        ah.setSectionResizeMode(QHeaderView.Stretch)
+        ah.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.alert_table.setColumnWidth(3, 34)
+        self.alert_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.alert_table.verticalHeader().setVisible(False)
+        alert_lay.addWidget(self.alert_table)
+        self.tabs.addTab(alert_w, "预警")
+
+        self.tabs.addTab(self._build_replay_tab(), "回放")
+        dock.setWidget(self.tabs)
+        self.addDockWidget(Qt.BottomDockWidgetArea, dock)
+
+    def refresh_positions_panel(self):
+        pos_rows = []     # (cells, ticket, is_long)
+        order_rows = []   # (cells, ticket, is_long)
+        account_info = None
+        if self.simulation_mode and self.replay_engine is not None:
+            acc = self.replay_engine.account
+            account_info = acc
+            mid = self.replay_engine.current_mid()
+            for p in acc.positions:
+                cells = [f"{p.symbol}_模拟", "多" if p.is_long else "空", f"{p.volume}",
+                         f"{p.price_open}", f"{mid:.2f}", f"{p.floating_profit(mid, acc.contract_size):.2f}",
+                         f"{p.sl}" if p.sl else "-", f"{p.tp}" if p.tp else "-"]
+                pos_rows.append((cells, p.ticket, p.is_long))
+            for o in acc.orders:
+                cells = [f"{o.symbol}_模拟", "买" if o.is_buy else "卖", f"{o.volume}",
+                         f"{o.price}", "-", "-",
+                         f"{o.sl}" if o.sl else "-", f"{o.tp}" if o.tp else "-"]
+                order_rows.append((cells, o.ticket, o.is_buy))
+        else:
+            account_info = self.manager.account()
+            for p in self.manager.all_positions():
+                cells = [p.symbol, self.TYPE_TEXT.get(p.type, str(p.type)), f"{p.volume}",
+                         f"{p.price_open}", f"{p.price_current}", f"{p.profit:.2f}",
+                         f"{p.sl}" if p.sl else "-", f"{p.tp}" if p.tp else "-"]
+                pos_rows.append((cells, p.ticket, p.type == 0))
+            for o in self.manager.all_orders():
+                cells = [o.symbol, self.TYPE_TEXT.get(o.type, str(o.type)), f"{o.volume_current}",
+                         f"{o.price_open}", "-", "-",
+                         f"{o.sl}" if o.sl else "-", f"{o.tp}" if o.tp else "-"]
+                order_rows.append((cells, o.ticket, o.type % 2 == 0))
+
+        has_info = account_info is not None
+        self.pos_table.setRowCount(0)   # 先清空，避免残留按钮/跨列
+        self.pos_table.clearSpans()
+        self.pos_table.setRowCount(len(pos_rows) + len(order_rows) + (1 if has_info else 0))
+
+        r = 0
+        for cells, ticket, is_long in pos_rows:
+            self._fill_pos_row(r, cells, ticket, False, is_long)
+            r += 1
+        if has_info:
+            self._fill_account_info_row(r, account_info)
+            r += 1
+        for cells, ticket, is_long in order_rows:
+            self._fill_pos_row(r, cells, ticket, True, is_long)
+            r += 1
+
+    def _fill_pos_row(self, r, cells, ticket, is_order, is_long):
+        for c, val in enumerate(cells):
+            item = QTableWidgetItem(val)
+            item.setTextAlignment(Qt.AlignCenter | Qt.AlignVCenter)
+            if c == 0:
+                item.setForeground(QColor("#00c853" if is_long else "#ff5252"))
+            elif c == 5:
+                try:
+                    v = float(str(val).replace(",", ""))
+                    item.setForeground(QColor("#00c853" if v >= 0 else "#ff5252"))
+                except (ValueError, AttributeError):
+                    pass
+            self.pos_table.setItem(r, c, item)
+        btn = QPushButton("✕")
+        btn.setFixedSize(26, 22)
+        btn.setStyleSheet("QPushButton { color: #ffffff; background-color: #d64541; "
+                          "border: none; border-radius: 4px; font-size: 14px; font-weight: bold; }")
+        btn.setToolTip("平仓/撤单")
+        btn.clicked.connect(lambda checked=False, tk=ticket, od=is_order: self._close_ticket(tk, od))
+        self.pos_table.setCellWidget(r, 8, btn)
+
+    def _fill_account_info_row(self, r, acc):
+        if hasattr(acc, "margin_free"):
+            text = (f"余额 {acc.balance:.2f}    预付款 {acc.margin:.2f}    "
+                    f"可用付款 {acc.margin_free:.2f}    预付款维持率 {acc.margin_level:.0f}%")
+        else:
+            mid = self.replay_engine.current_mid() if self.replay_engine else 0.0
+            text = f"余额 {acc.balance:.2f}    净值 {acc.equity(mid):.2f}"
+        item = QTableWidgetItem(text)
+        item.setFlags(Qt.NoItemFlags)
+        item.setForeground(QColor("#4da6ff"))
+        item.setTextAlignment(Qt.AlignCenter | Qt.AlignVCenter)
+        self.pos_table.setItem(r, 0, item)
+        self.pos_table.setSpan(r, 0, 1, 9)
+        self.pos_table.setRowHeight(r, 26)
+
+    def _close_ticket(self, ticket, is_order):
+        if self.simulation_mode and self.replay_engine is not None:
+            acc = self.replay_engine.account
+            if is_order:
+                acc.cancel(ticket)
+            else:
+                acc.close(ticket, self.replay_engine.current_mid(), self.replay_engine.current_time_ms())
+            QTimer.singleShot(0, self._refresh_panels)   # 延迟刷新，避免销毁正在点击的按钮
+            if self.replay_chart is not None:
+                self.replay_chart.refresh()
+            return
+        if is_order:
+            r = self.trader.cancel(ticket)
+            self.statusBar().showMessage(f"撤单 {'✓' if r.ok else '✗'} {r.retcode_text}", 5000)
+        else:
+            r = self.trader.close(ticket)
+            self.statusBar().showMessage(f"平仓 {'✓' if r.ok else '✗'} {r.retcode_text}", 5000)
+        QTimer.singleShot(0, self._refresh_panels)
+        for cw in self.charts.values():
+            cw.refresh_positions()
+
+    def refresh_history_panel(self):
+        rows = []
+        if self.simulation_mode and self.replay_engine is not None:
+            acc = self.replay_engine.account
+            for p, exit_price, profit, close_time in acc.deals:
+                is_long = p.is_long
+                t_in = datetime.fromtimestamp((p.time_open - SERVER_OFFSET_MS) / 1000.0, tz=timezone.utc).strftime("%H:%M:%S")
+                t_out = datetime.fromtimestamp((close_time - SERVER_OFFSET_MS) / 1000.0, tz=timezone.utc).strftime("%H:%M:%S")
+                rows.append([f"{p.symbol}_模拟", "多" if is_long else "空", f"{p.volume}",
+                             f"{p.price_open}", f"{exit_price}", f"{profit:.2f}", t_in, t_out])
+        else:
+            for entry, exit_ in self.manager.today_all_deals():
+                is_long = entry.type == 0
+                t_in = datetime.fromtimestamp(entry.time, tz=timezone.utc).strftime("%H:%M:%S")
+                t_out = datetime.fromtimestamp(exit_.time, tz=timezone.utc).strftime("%H:%M:%S")
+                rows.append([entry.symbol, "多" if is_long else "空", f"{entry.volume}",
+                             f"{entry.price}", f"{exit_.price}", f"{exit_.profit:.2f}", t_in, t_out])
+        self.history_table.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            for c, val in enumerate(row):
+                item = QTableWidgetItem(val)
+                item.setTextAlignment(Qt.AlignCenter | Qt.AlignVCenter)
+                if c == 0:
+                    item.setForeground(QColor("#00c853" if row[1] == "多" else "#ff5252"))
+                elif c == 5:
+                    item.setForeground(QColor("#00c853" if float(row[5]) >= 0 else "#ff5252"))
+                self.history_table.setItem(r, c, item)
+        n = len(rows)
+        total = sum(float(r[5]) for r in rows)
+        wins = sum(1 for r in rows if float(r[5]) > 0)
+        win_rate = (wins / n * 100) if n else 0
+        self.history_summary.setText(f"今日已平 {n} 笔   总盈亏 {total:+.2f}   胜率 {win_rate:.1f}%")
+
+    # ---------- 价格预警 ----------
+    def add_alert(self, symbol, price, above):
+        self.alerts.append({"symbol": symbol, "price": price, "above": above, "active": True})
+        self.refresh_alerts_panel()
+
+    def remove_alert(self, index):
+        if 0 <= index < len(self.alerts):
+            self.alerts.pop(index)
+            self.refresh_alerts_panel()
+
+    def refresh_alerts_panel(self):
+        active = [(i, a) for i, a in enumerate(self.alerts) if a["active"]]
+        self.alert_table.setRowCount(len(active))
+        for r, (i, a) in enumerate(active):
+            vals = [a["symbol"], "上方" if a["above"] else "下方", f"{a['price']:.2f}"]
+            for c, val in enumerate(vals):
+                item = QTableWidgetItem(val)
+                item.setTextAlignment(Qt.AlignCenter | Qt.AlignVCenter)
+                if c == 0:
+                    item.setForeground(QColor("#00c853" if a["above"] else "#ff5252"))
+                self.alert_table.setItem(r, c, item)
+            btn = QPushButton("✕")
+            btn.setFixedSize(26, 22)
+            btn.setStyleSheet("QPushButton { color: #ffffff; background-color: #d64541; "
+                              "border: none; border-radius: 4px; font-size: 14px; font-weight: bold; }")
+            btn.setToolTip("删除预警")
+            btn.clicked.connect(lambda checked=False, idx=i: self.remove_alert(idx))
+            self.alert_table.setCellWidget(r, 3, btn)
+
+    def check_alerts(self):
+        fired = []
+        for a in self.alerts:
+            if not a["active"]:
+                continue
+            tk = self.manager.current_tick(a["symbol"])
+            if tk is None:
+                continue
+            mid = (float(tk.bid) + float(tk.ask)) / 2.0
+            if (a["above"] and mid >= a["price"]) or ((not a["above"]) and mid <= a["price"]):
+                a["active"] = False
+                fired.append(a)
+        if fired:
+            self._fire_alerts(fired)
+            self.refresh_alerts_panel()
+
+    def _fire_alerts(self, fired):
+        QApplication.beep()
+        msg = "  ".join(f"{a['symbol']} {'突破上方' if a['above'] else '跌破下方'} {a['price']:.2f}" for a in fired)
+        self.statusBar().showMessage(f"⚠ 预警触发 {msg}", 8000)
+
+    # ---------- 历史回放 ----------
+    def _build_replay_tab(self):
+        w = QWidget()
+        lay = QGridLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.addWidget(QLabel("品种"), 0, 0)
+        self.replay_symbol = QComboBox()
+        lay.addWidget(self.replay_symbol, 0, 1)
+        lay.addWidget(QLabel("日期"), 0, 2)
+        self.replay_date = QDateEdit(QDate.currentDate())
+        self.replay_date.setDisplayFormat("yyyy-MM-dd")
+        self.replay_date.setCalendarPopup(True)
+        lay.addWidget(self.replay_date, 0, 3)
+        lay.addWidget(QLabel("初始资金"), 1, 0)
+        self.replay_capital = QDoubleSpinBox()
+        self.replay_capital.setRange(1, 1e9)
+        self.replay_capital.setDecimals(2)
+        self.replay_capital.setValue(10000.0)
+        lay.addWidget(self.replay_capital, 1, 1)
+        lay.addWidget(QLabel("杠杆"), 1, 2)
+        self.replay_leverage = QDoubleSpinBox()
+        self.replay_leverage.setRange(1, 1000)
+        self.replay_leverage.setValue(100.0)
+        lay.addWidget(self.replay_leverage, 1, 3)
+        lay.addWidget(QLabel("滑点(点)"), 2, 0)
+        self.replay_slippage = QDoubleSpinBox()
+        self.replay_slippage.setRange(0, 1000)
+        self.replay_slippage.setDecimals(1)
+        self.replay_slippage.setValue(0.0)
+        lay.addWidget(self.replay_slippage, 2, 1)
+        lay.addWidget(QLabel("延迟(ms)"), 2, 2)
+        self.replay_latency = QSpinBox()
+        self.replay_latency.setRange(0, 60000)
+        self.replay_latency.setValue(0)
+        lay.addWidget(self.replay_latency, 2, 3)
+        lay.addWidget(QLabel("倍速"), 3, 0)
+        self.replay_speed = QComboBox()
+        for s in [1, 2, 5, 10, 20, 50, 100, 200, 500]:
+            self.replay_speed.addItem(f"{s}x", s)
+        self.replay_speed.currentIndexChanged.connect(self._on_speed_changed)
+        lay.addWidget(self.replay_speed, 3, 1)
+        self.replay_btn = QPushButton("开始回放")
+        self.replay_btn.clicked.connect(self.toggle_replay)
+        lay.addWidget(self.replay_btn, 3, 2)
+        self.replay_stop_btn = QPushButton("停止")
+        self.replay_stop_btn.clicked.connect(self.stop_replay)
+        lay.addWidget(self.replay_stop_btn, 3, 3)
+        # 全局进度条（带可见区间窗口高亮）
+        self.replay_slider = RangeSlider()
+        self.replay_slider.setRange(0, 1000)
+        self.replay_slider.sliderPressed.connect(self._on_slider_pressed)
+        self.replay_slider.sliderMoved.connect(self._replay_seek_preview)
+        self.replay_slider.sliderReleased.connect(self._replay_seek_commit)
+        lay.addWidget(QLabel("全局"), 4, 0)
+        lay.addWidget(self.replay_slider, 4, 1, 1, 6)
+        # 局部进度条（在可见区间内细致拉动）
+        self.replay_local_slider = QSlider(Qt.Horizontal)
+        self.replay_local_slider.setRange(0, 1000)
+        self.replay_local_slider.sliderPressed.connect(self._on_slider_pressed)
+        self.replay_local_slider.sliderMoved.connect(self._replay_local_seek)
+        self.replay_local_slider.sliderReleased.connect(self._replay_seek_commit)
+        lay.addWidget(QLabel("局部"), 5, 0)
+        lay.addWidget(self.replay_local_slider, 5, 1, 1, 6)
+        self.replay_status = QLabel("未开始")
+        lay.addWidget(self.replay_status, 6, 0, 1, 7)
+        return w
+
+    def start_replay(self):
+        if not self._ensure_connected():
+            self.statusBar().showMessage("连接 MT5 失败，请确认终端已登录", 5000)
+            return
+        symbol = self.replay_symbol.currentText().strip().upper()
+        if not symbol:
+            self.statusBar().showMessage("请先收藏品种，再选择回放品种", 5000)
+            return
+        day_date = self.replay_date.date().toPython()
+        date_str = day_date.strftime("%Y-%m-%d")
+        ticks = self.manager.day_ticks(symbol, day_date)
+        if ticks is None or len(ticks) == 0:
+            self.statusBar().showMessage(f"{symbol} {date_str} 无数据", 5000)
+            return
+        tm = ticks["time_msc"].astype(np.int64)
+        bid = ticks["bid"].astype(np.float64)
+        ask = ticks["ask"].astype(np.float64)
+        si = self.manager.symbol_info(symbol)
+        contract_size = si.trade_contract_size if si else 1.0
+
+        def make_account():
+            return PaperAccount(
+                capital=self.replay_capital.value(),
+                leverage=self.replay_leverage.value(),
+                slippage=self.replay_slippage.value(),
+                latency_ms=self.replay_latency.value(),
+                contract_size=contract_size,
+            )
+
+        self.replay_engine = ReplayEngine(symbol, tm, bid, ask, make_account)
+        self.simulation_mode = True
+        self.replay_chart = ReplayChartWindow(self.replay_engine)
+        self.mdi.addSubWindow(self.replay_chart)
+        self.replay_chart.show()
+        self._update_equity_curve()   # 立即显示初始资金曲线
+        self.replay_playing = True
+        self.replay_btn.setText("暂停")
+        self._reset_replay_anchor()
+        self.replay_timer.start(16)
+        self.statusBar().showMessage(f"开始回放 {symbol} {date_str}（{len(tm)} tick）· 已进入模拟模式", 5000)
+
+    def pause_replay(self):
+        self.replay_playing = False
+        self.replay_timer.stop()
+        self.replay_btn.setText("继续")
+
+    def toggle_replay(self):
+        if self.replay_engine is None:
+            self.start_replay()
+        elif self.replay_playing:
+            self.pause_replay()
+        else:
+            self.replay_playing = True
+            self.replay_btn.setText("暂停")
+            self._reset_replay_anchor()
+            self.replay_timer.start(16)
+
+    def stop_replay(self):
+        self.pause_replay()
+        if self.replay_chart is not None:
+            self.replay_chart.close()
+            self.replay_chart = None
+        self.replay_engine = None
+        self.simulation_mode = False
+        self.replay_btn.setText("开始回放")
+        self.replay_status.setText("已停止")
+        self.replay_slider.setValue(0)
+        self._refresh_panels()
+
+    def _on_speed_changed(self):
+        # 中途改倍速时重置锚点，新倍速从当前位置起算，不把之前的累积时间乘倍
+        if self.replay_engine is not None and self.replay_playing:
+            self._reset_replay_anchor()
+
+    def _reset_replay_anchor(self):
+        self._replay_anchor_real = time.monotonic()
+        self._replay_anchor_time = self.replay_engine.current_time_ms()
+
+    def _replay_tick(self):
+        eng = self.replay_engine
+        if eng is None or not self.replay_playing:
+            return
+        now = time.monotonic()
+        elapsed_ms = int((now - self._replay_anchor_real) * 1000)
+        speed = self.replay_speed.currentData()
+        target = self._replay_anchor_time + elapsed_ms * speed
+        eng.advance_time(target, max_steps=200000)
+        self.replay_slider.blockSignals(True)
+        self.replay_slider.setValue(int(eng.idx / max(eng.n - 1, 1) * 1000))
+        self.replay_slider.blockSignals(False)
+        mid = eng.current_mid()
+        acc = eng.account
+        t = datetime.fromtimestamp((eng.current_time_ms() - SERVER_OFFSET_MS) / 1000.0, tz=timezone.utc)
+        self.replay_status.setText(
+            f"{t.strftime('%H:%M:%S')}  价格 {mid:.2f}  净值 {acc.equity(mid):.2f}  "
+            f"浮盈 {acc.floating(mid):+.2f}  持仓 {len(acc.positions)}"
+        )
+        if self.replay_chart is not None:
+            self.replay_chart.refresh()
+        self._update_range_indicators()
+        self._update_equity_curve()
+        self._replay_panel_counter = getattr(self, "_replay_panel_counter", 0) + 1
+        if self._replay_panel_counter >= 15:   # 面板约 250ms 刷新一次（表格是汇总，无需 60 帧）
+            self._replay_panel_counter = 0
+            self._refresh_panels()
+        if eng.idx >= eng.n - 1:
+            self.pause_replay()
+
+    def _on_slider_pressed(self):
+        if self.replay_playing:
+            self.pause_replay()
+
+    def _replay_seek_preview(self, value):
+        eng = self.replay_engine
+        if eng is None:
+            return
+        idx = int(value / 1000.0 * max(eng.n - 1, 1))
+        eng.seek(idx)
+        mid = eng.current_mid()
+        self.replay_status.setText(f"定位 {idx + 1}/{eng.n}  价格 {mid:.2f}（松手后结算）")
+        if self.replay_chart is not None:
+            self.replay_chart.refresh()
+
+    def _replay_seek_commit(self):
+        eng = self.replay_engine
+        if eng is None:
+            return
+        eng.rebuild(eng.idx)
+        self._reset_replay_anchor()
+        self._update_range_indicators()
+        self._update_equity_curve()
+        mid = eng.current_mid()
+        acc = eng.account
+        t = datetime.fromtimestamp((eng.current_time_ms() - SERVER_OFFSET_MS) / 1000.0, tz=timezone.utc)
+        self.replay_status.setText(
+            f"{t.strftime('%H:%M:%S')}  价格 {mid:.2f}  净值 {acc.equity(mid):.2f}  "
+            f"浮盈 {acc.floating(mid):+.2f}  持仓 {len(acc.positions)}"
+        )
+        if self.replay_chart is not None:
+            self.replay_chart.refresh()
+        self._refresh_panels()
+
+    def _replay_local_seek(self, value):
+        """局部进度条：在当前可见时间区间内细致拉动。"""
+        eng = self.replay_engine
+        if eng is None or self.replay_chart is None:
+            return
+        vb = self.replay_chart.plot.getPlotItem().vb
+        xmin, xmax = vb.viewRange()[0]
+        full_x = self.replay_chart.full_x
+        target_x = xmin + (value / 1000.0) * (xmax - xmin)
+        idx = int(np.searchsorted(full_x, target_x))
+        idx = max(0, min(idx, eng.n - 1))
+        eng.seek(idx)
+        self.replay_slider.blockSignals(True)
+        self.replay_slider.setValue(int(idx / max(eng.n - 1, 1) * 1000))
+        self.replay_slider.blockSignals(False)
+        if self.replay_chart is not None:
+            self.replay_chart.refresh()
+
+    def _update_range_indicators(self):
+        """更新全局高亮区间 + 局部进度条位置。"""
+        if self.replay_engine is None or self.replay_chart is None:
+            return
+        eng = self.replay_engine
+        full_x = self.replay_chart.full_x
+        vb = self.replay_chart.plot.getPlotItem().vb
+        xmin, xmax = vb.viewRange()[0]
+        total = float(full_x[-1] - full_x[0])
+        if total > 0:
+            a = int((xmin - float(full_x[0])) / total * 1000)
+            b = int((xmax - float(full_x[0])) / total * 1000)
+            self.replay_slider.set_highlight(max(0, a), min(1000, b))
+        current_x = (eng.current_time_ms() - SERVER_OFFSET_MS) / 1000.0
+        if xmax > xmin:
+            local_val = int((current_x - xmin) / (xmax - xmin) * 1000)
+            self.replay_local_slider.blockSignals(True)
+            self.replay_local_slider.setValue(max(0, min(1000, local_val)))
+            self.replay_local_slider.blockSignals(False)
+
+    def _update_equity_curve(self):
+        self.equity_plot.setLabel("left", "盈亏")
+        if self.equity_mode.currentData() == "today":
+            self._update_today_equity()
+        else:
+            self._update_sim_equity()
+
+    def _update_sim_equity(self):
+        eng = self.replay_engine
+        if eng is None:
+            return
+        acc = eng.account
+        deals = sorted(acc.deals, key=lambda d: d[3])   # [(pos, exit_price, profit, close_time)]
+        xs, ys = [], []
+        running = 0.0
+        if deals:
+            first_x = (deals[0][3] - SERVER_OFFSET_MS) / 1000.0
+            xs.append(first_x)
+            ys.append(0.0)
+        for _, _, profit, close_time in deals:
+            running += profit
+            xs.append((close_time - SERVER_OFFSET_MS) / 1000.0)
+            ys.append(running)
+        # 当前点：加上浮盈（作为"现在"单点，不逐 tick 实时跟踪）
+        mid = eng.current_mid()
+        floating = acc.floating(mid)
+        current_x = (eng.current_time_ms() - SERVER_OFFSET_MS) / 1000.0
+        xs.append(current_x)
+        ys.append(running + floating)
+        self.equity_curve.setData(xs, ys)
+
+    def _update_today_equity(self):
+        xs, ys = self._today_equity_curve()
+        if xs:
+            self.equity_curve.setData(xs, ys)
+
+    def _today_equity_curve(self):
+        """真实账户今天的当日盈亏曲线（从当日第一笔订单到最新，阶梯式累加 + 当前浮盈）。"""
+        deals = sorted(self.manager.today_all_deals(), key=lambda p: p[1].time)
+        xs, ys = [], []
+        running = 0.0
+        if deals:
+            # 起点：当日第一笔订单的时间，盈亏 0
+            first_x = (deals[0][1].time_msc - SERVER_OFFSET_MS) / 1000.0
+            xs.append(first_x)
+            ys.append(0.0)
+        for _, exit_ in deals:
+            running += exit_.profit
+            xs.append((exit_.time_msc - SERVER_OFFSET_MS) / 1000.0)
+            ys.append(running)
+        floating = sum(p.profit for p in self.manager.all_positions())
+        now_x = time.time()
+        xs.append(now_x)
+        ys.append(running + floating)
+        return xs, ys
+
+    def _on_equity_mode_changed(self):
+        self._update_equity_curve()
+
+    def _replay_order(self, direction):
+        eng = self.replay_engine
+        if eng is None:
+            return
+        vol = self.replay_chart.volume_spin.value() if self.replay_chart is not None else DEFAULT_VOLUME
+        if direction == "buy":
+            eng.add_action({"type": "buy", "volume": vol})
+        elif direction == "sell":
+            eng.add_action({"type": "sell", "volume": vol})
+        elif direction == "close":
+            eng.add_action({"type": "close", "volume": vol})
+        if self.replay_chart is not None:
+            self.replay_chart.refresh()
+        self._refresh_panels()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyleSheet(DARK_QSS)
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
