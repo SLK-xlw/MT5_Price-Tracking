@@ -526,6 +526,126 @@ def compute_density(times_sec):
     return centers, norm, 5.0
 
 
+class ActivityCurveItem(pg.GraphicsObject):
+    """价格路径：按 5 秒桶活跃度调节线宽/透明度（密集段粗亮，稀疏段细淡）。"""
+
+    LEVELS = (0.16, 0.4, 0.7)                                  # 活跃度阈值 -> 4 档
+    STYLES = ((1.0, 70), (1.8, 150), (2.6, 215), (3.6, 255))   # (线宽 px, alpha)
+
+    def __init__(self):
+        super().__init__()
+        self._x = None
+        self._y = None
+        self._pt_bucket = None      # 每个数据点所属桶下标
+        self._bucket_tier = None    # 每个桶的活跃度档位 0..3
+        self._geom_key = None
+        self._geom = None
+        self._path_key = None
+        self._paths = None
+        self._tier_ver = 0
+        self._pens = []
+        for w, a in self.STYLES:
+            pen = pg.mkPen(QColor(77, 166, 255, a), width=w)
+            pen.setCosmetic(True)   # 线宽固定为屏幕像素
+            self._pens.append(pen)
+        self.setZValue(0.2)         # 价格路径(0)之上、活跃度柱(0.5)/遮罩(1)之下
+
+    # ---------- 数据 ----------
+    def set_data(self, x, y, pt_bucket, bucket_tier):
+        self.prepareGeometryChange()
+        self._x = x
+        self._y = y
+        self._pt_bucket = pt_bucket
+        self._bucket_tier = bucket_tier
+        self._geom_key = None
+        self._path_key = None
+        self._tier_ver += 1
+        self.update()
+
+    def set_bucket_tier(self, bucket_tier):
+        """只更新档位（回放推进时用，x/y 不变）。"""
+        self._bucket_tier = bucket_tier
+        self._path_key = None
+        self._tier_ver += 1
+        self.update()
+
+    def boundingRect(self):
+        if self._x is None or len(self._x) == 0:
+            return QRectF()
+        x0 = float(self._x[0])
+        x1 = float(self._x[-1])
+        y0 = float(np.min(self._y))
+        y1 = float(np.max(self._y))
+        return QRectF(x0, y0, max(x1 - x0, 1e-9), max(y1 - y0, 1e-9))
+
+    # ---------- 绘制 ----------
+    def _get_geom(self):
+        """按当前视图宽度做峰值下采样，返回 (xs, ys, 采样点桶下标)。"""
+        vb = self.getViewBox()
+        xr = vb.viewRange()[0] if vb is not None else (float(self._x[0]), float(self._x[-1]))
+        wpx = int(vb.width()) if vb is not None else 800
+        wpx = max(wpx, 100)
+        key = (round(float(xr[0]), 6), round(float(xr[1]), 6), wpx, len(self._x))
+        if self._geom_key == key:
+            return self._geom
+        x, y = self._x, self._y
+        i0 = int(np.searchsorted(x, xr[0], side="left")) - 1
+        i1 = int(np.searchsorted(x, xr[1], side="right")) + 1
+        i0 = max(i0, 0)
+        i1 = min(i1, len(x))
+        if i1 - i0 < 2:
+            self._geom_key = key
+            self._geom = None
+            return None
+        xs = x[i0:i1]
+        ys = y[i0:i1]
+        pb = self._pt_bucket[i0:i1]
+        n = len(xs)
+        ds = max(1, n // (wpx * 2))
+        if ds > 1:
+            m = n // ds
+            xb = xs[:m * ds].reshape(m, ds)
+            yb = ys[:m * ds].reshape(m, ds)
+            pbb = pb[:m * ds].reshape(m, ds)
+            xs = np.repeat(xb[:, ds // 2], 2)
+            ys = np.empty(2 * m)
+            ys[0::2] = yb.max(axis=1)
+            ys[1::2] = yb.min(axis=1)
+            pb = np.repeat(pbb[:, ds // 2], 2)
+        self._geom_key = key
+        self._geom = (xs, ys, pb)
+        return self._geom
+
+    def _get_paths(self, geom):
+        key = (self._geom_key, self._tier_ver)
+        if self._path_key == key:
+            return self._paths
+        xs, ys, pb = geom
+        tier = self._bucket_tier[pb]
+        n = len(xs)
+        paths = []
+        for t in range(len(self._pens)):
+            conn = np.zeros(n, dtype=np.int32)
+            conn[:-1] = (tier[:-1] == t)
+            if conn.any():
+                paths.append((t, pg.arrayToQPath(xs, ys, connect=conn, finiteCheck=False)))
+        self._path_key = key
+        self._paths = paths
+        return paths
+
+    def paint(self, p, *args):
+        if self._x is None or len(self._x) < 2 or self._bucket_tier is None:
+            return
+        geom = self._get_geom()
+        if geom is None:
+            return
+        paths = self._get_paths(geom)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for t, path in paths:
+            p.setPen(self._pens[t])
+            p.drawPath(path)
+
+
 class ChartWindow(QMdiSubWindow):
     """单个品种的纯价格路径子窗口（缩放/平移由 pyqtgraph 内置）。"""
 
@@ -608,6 +728,9 @@ class ChartWindow(QMdiSubWindow):
         self.density_cb = QCheckBox("活跃度")
         self.density_cb.toggled.connect(self._toggle_density)
         strip_lay.addWidget(self.density_cb)
+        self.width_cb = QCheckBox("活跃度线宽")
+        self.width_cb.toggled.connect(self._toggle_activity_width)
+        strip_lay.addWidget(self.width_cb)
         strip_lay.addStretch(1)
         container_lay.addWidget(strip)
         container_lay.addWidget(self.plot)
@@ -626,6 +749,7 @@ class ChartWindow(QMdiSubWindow):
         self._density_centers = None
         self._density_norm = None
         self._density_width = 5.0
+        self._act_curve = None
 
         self.plot.getPlotItem().vb.setMenuEnabled(False)
         self.plot.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -702,6 +826,8 @@ class ChartWindow(QMdiSubWindow):
         if self.density_cb.isChecked():
             self._compute_density_data()
             self._refresh_density_bars()
+        if self.width_cb.isChecked():
+            self._update_activity_curve()
 
     def _on_mouse_moved(self, evt):
         pos = evt[0]
@@ -845,6 +971,33 @@ class ChartWindow(QMdiSubWindow):
             self.plot.removeItem(self._density_bars)
             self._density_bars = None
         self._density_last_y = None
+
+    def _toggle_activity_width(self, enabled):
+        if enabled:
+            self._update_activity_curve()
+        else:
+            if getattr(self, "_act_curve", None) is not None:
+                self.plot.removeItem(self._act_curve)
+                self._act_curve = None
+            self.curve.setVisible(True)
+
+    def _update_activity_curve(self):
+        if not self.width_cb.isChecked() or self.times_msc is None or len(self.times_msc) < 2:
+            return
+        self._compute_density_data()
+        centers = self._density_centers
+        if centers is None or len(centers) < 1:
+            return
+        x = (self.times_msc - SERVER_OFFSET_MS) / 1000.0
+        start = float(centers[0]) - self._density_width / 2.0
+        bidx = ((x - start) / self._density_width).astype(np.int32)
+        np.clip(bidx, 0, len(self._density_norm) - 1, out=bidx)
+        tier_bucket = np.digitize(self._density_norm, ActivityCurveItem.LEVELS).astype(np.int8)
+        if self._act_curve is None:
+            self._act_curve = ActivityCurveItem()
+            self.plot.addItem(self._act_curve, ignoreBounds=True)
+        self._act_curve.set_data(x, self.prices, bidx, tier_bucket)
+        self.curve.setVisible(False)
 
     def _on_filter_changed(self):
         self.refresh_positions()
@@ -1135,6 +1288,9 @@ class ReplayChartWindow(QMdiSubWindow):
         self.density_cb = QCheckBox("活跃度")
         self.density_cb.toggled.connect(self._toggle_density)
         strip_lay.addWidget(self.density_cb)
+        self.width_cb = QCheckBox("活跃度线宽")
+        self.width_cb.toggled.connect(self._toggle_activity_width)
+        strip_lay.addWidget(self.width_cb)
         strip_lay.addStretch(1)
         container_lay.addWidget(strip)
         container_lay.addWidget(self.plot)
@@ -1181,6 +1337,8 @@ class ReplayChartWindow(QMdiSubWindow):
         self._density_width = 5.0
         self._density_edges = None
         self._density_full_counts = None
+        self._act_curve = None
+        self._act_pt_bucket = None
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_density_range_changed)
         self.refresh()
 
@@ -1257,6 +1415,10 @@ class ReplayChartWindow(QMdiSubWindow):
         self._density_edges = edges
         self._density_full_counts = counts
         self._density_width = 5.0
+        # 每个数据点所属桶（按全天分桶固定，回放推进时不用重算）
+        self._act_pt_bucket = np.clip(
+            np.searchsorted(edges, fx, side="right") - 1, 0, len(counts) - 1
+        ).astype(np.int32)
 
     def _replay_density_seen(self):
         """只取已回放到的 tick 为止的桶计数（不泄露未来活跃度）。"""
@@ -1316,6 +1478,37 @@ class ReplayChartWindow(QMdiSubWindow):
             self.plot.removeItem(self._density_bars)
             self._density_bars = None
         self._density_last_y = None
+
+    def _toggle_activity_width(self, enabled):
+        if enabled:
+            self._update_activity_curve()
+        else:
+            if getattr(self, "_act_curve", None) is not None:
+                self.plot.removeItem(self._act_curve)
+                self._act_curve = None
+            self.curve.setVisible(True)
+
+    def _update_activity_curve(self):
+        if not self.width_cb.isChecked():
+            return
+        if getattr(self, "_density_edges", None) is None:
+            self._compute_density_data()
+        if getattr(self, "_density_edges", None) is None:
+            return
+        centers, norm = self._replay_density_seen()
+        if centers is None or norm is None or len(norm) == 0:
+            return
+        nb = len(self._density_full_counts)
+        tier_bucket = np.zeros(nb, dtype=np.int8)
+        tier_bucket[:len(norm)] = np.digitize(norm, ActivityCurveItem.LEVELS)
+        if self._act_curve is None:
+            self._act_curve = ActivityCurveItem()
+            self.plot.addItem(self._act_curve, ignoreBounds=True)
+            self._act_curve.set_data(self.full_x, self.full_y,
+                                     self._act_pt_bucket, tier_bucket)
+        else:
+            self._act_curve.set_bucket_tier(tier_bucket)   # 只更新档位，x/y 不动
+        self.curve.setVisible(False)
 
     def _on_filter_changed(self):
         self._marker_signature = None   # 强制重建标记，应用过滤
@@ -1413,6 +1606,8 @@ class ReplayChartWindow(QMdiSubWindow):
             self._rebuild_markers(acc)
         if self.density_cb.isChecked():
             self._refresh_density_bars()   # 活跃度也只画到当前回放位置
+        if self.width_cb.isChecked():
+            self._update_activity_curve()   # 线宽活跃度同样只到当前回放位置
         self.plot.setTitle(f"{eng.symbol} 回放  {idx + 1}/{eng.n} tick  价格 {mid:.2f}")
 
     def _rebuild_markers(self, acc):
