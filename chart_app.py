@@ -51,6 +51,18 @@ QListWidget { background-color: #141414; color: #e0e0e0; border: 1px solid #2a2a
 QPushButton { background-color: #2a2a2a; color: #e0e0e0; border: none; padding: 5px 14px; }
 QPushButton:hover { background-color: #3a3a3a; }
 QTableWidget { gridline-color: #888888; }
+/* 主窗口分隔条（拖拽调整 dock / 窗口大小的边界，更明显） */
+QMainWindow::separator { background-color: #3a3a3a; width: 5px; height: 5px; }
+QMainWindow::separator:hover { background-color: #4da6ff; }
+QDockWidget::title { background-color: #1a1a1a; border-bottom: 1px solid #333333; padding: 4px 8px; }
+/* MDI 浏览器式标签页 */
+QTabBar { background-color: #141414; }
+QTabBar::tab { background-color: #1a1a1a; color: #9e9e9e; padding: 6px 14px; margin-right: 2px;
+               border: 1px solid #2c2c2c; border-bottom: none;
+               border-top-left-radius: 4px; border-top-right-radius: 4px; }
+QTabBar::tab:selected { background-color: #2b2b2b; color: #ffffff; border-top: 2px solid #4da6ff; }
+QTabBar::tab:hover { background-color: #333333; }
+QTabWidget::pane { border: 1px solid #333333; }
 """
 
 
@@ -1375,9 +1387,20 @@ class ChartWindow(QMdiSubWindow):
 class ReplayChartWindow(QMdiSubWindow):
     """回放图表：与正常图表同一套交互，高亮边框。"""
 
+    def closeEvent(self, ev):
+        cb = getattr(self, "on_close", None)
+        self.on_close = None
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+        super().closeEvent(ev)
+
     def __init__(self, engine):
         super().__init__()
         self.engine = engine
+        self.on_close = None
         self.setWindowTitle(f"【模拟】回放 {engine.symbol}")
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.resize(780, 420)
@@ -1932,6 +1955,10 @@ class MainWindow(QMainWindow):
         self.resize(1100, 620)
 
         self.mdi = QMdiArea()
+        self.mdi.setViewMode(QMdiArea.ViewMode.TabbedView)   # 浏览器式标签页排列
+        self.mdi.setDocumentMode(True)
+        self.mdi.setTabsClosable(True)
+        self.mdi.setTabsMovable(True)
         self.setCentralWidget(self.mdi)
         self.mdi.subWindowActivated.connect(self._on_sub_activated)
         self._build_menu()
@@ -2020,8 +2047,12 @@ class MainWindow(QMainWindow):
         m_insert = mb.addMenu("插入")
         m_insert.addAction("搜索品种", lambda: self.search.setFocus())
         m_win = mb.addMenu("窗口")
-        m_win.addAction("平铺", self.mdi.tileSubWindows)
-        m_win.addAction("级联", self.mdi.cascadeSubWindows)
+        self.act_tabbed = m_win.addAction("标签页模式")
+        self.act_tabbed.setCheckable(True)
+        self.act_tabbed.setChecked(True)
+        self.act_tabbed.toggled.connect(self._on_tabbed_toggled)
+        m_win.addAction("平铺", self._tile_windows)
+        m_win.addAction("级联", self._cascade_windows)
         m_pers = mb.addMenu("个性化")
         m_pers.addAction("自动缩放(全图)", self._view_all)
 
@@ -2029,6 +2060,23 @@ class MainWindow(QMainWindow):
         cw = self._active_chart()
         if cw:
             cw.plot.getPlotItem().autoRange()
+
+    def _on_tabbed_toggled(self, on):
+        if on:
+            self.mdi.setViewMode(QMdiArea.ViewMode.TabbedView)
+        else:
+            self.mdi.setViewMode(QMdiArea.ViewMode.SubWindowView)
+            self.mdi.tileSubWindows()   # 自由窗口模式：先平铺，避免旧几何尺寸过大
+
+    def _tile_windows(self):
+        if self.act_tabbed.isChecked():
+            self.act_tabbed.setChecked(False)   # 先切到自由窗口模式再平铺
+        self.mdi.tileSubWindows()
+
+    def _cascade_windows(self):
+        if self.act_tabbed.isChecked():
+            self.act_tabbed.setChecked(False)
+        self.mdi.cascadeSubWindows()
 
     # ---------- 快捷键 ----------
     def _build_shortcuts(self):
@@ -2219,8 +2267,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("连接 MT5 失败", 3000)
             return
         if symbol in self.charts:
-            self.charts[symbol].showNormal()
-            self.charts[symbol].raise_()
+            sw = self.charts[symbol]
+            self.mdi.setActiveSubWindow(sw)   # 标签页模式下切到该标签
+            sw.raise_()
             return
         cw = ChartWindow(self.manager, symbol,
                          notify=self._notify,
@@ -2693,6 +2742,7 @@ class MainWindow(QMainWindow):
         self.simulation_mode = True
         self.replay_chart = ReplayChartWindow(self.replay_engine)
         self.mdi.addSubWindow(self.replay_chart)
+        self.replay_chart.on_close = self._on_replay_chart_destroyed
         self.replay_chart.show()
         self._update_equity_curve()   # 立即显示初始资金曲线
         self.replay_playing = True
@@ -2722,6 +2772,17 @@ class MainWindow(QMainWindow):
         if self.replay_chart is not None:
             self.replay_chart.close()
             self.replay_chart = None
+        self.replay_engine = None
+        self.simulation_mode = False
+        self.replay_btn.setText("开始回放")
+        self.replay_status.setText("已停止")
+        self.replay_slider.setValue(0)
+        self._refresh_panels()
+
+    def _on_replay_chart_destroyed(self, *args):
+        """用户点了回放标签页的关闭按钮：等同于停止回放，避免访问已销毁的窗口。"""
+        self.pause_replay()
+        self.replay_chart = None
         self.replay_engine = None
         self.simulation_mode = False
         self.replay_btn.setText("开始回放")
