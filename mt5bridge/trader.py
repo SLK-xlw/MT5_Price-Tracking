@@ -238,6 +238,23 @@ class Trader:
             "tp": tp,
         })
 
+    def modify_pending(self, ticket, price, sl=None, tp=None):
+        """修改已挂出的挂单价格（sl/tp 不传则保留原值）。"""
+        self._connect()
+        orders = mt5.orders_get(ticket=ticket) or []
+        if not orders:
+            return OrderResult(False, 0, "order not found")
+        o = orders[0]
+        req = {
+            "action": mt5.TRADE_ACTION_MODIFY,
+            "order": ticket,
+            "price": float(price),
+            "sl": float(o.sl if sl is None else sl),
+            "tp": float(o.tp if tp is None else tp),
+            "type_time": mt5.ORDER_TIME_GTC,
+        }
+        return self._send(req)
+
     # ---------- 查询 ----------
     def positions(self):
         """当前持仓列表。"""

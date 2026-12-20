@@ -1119,6 +1119,13 @@ class ChartWindow(QMdiSubWindow):
                 line = pg.InfiniteLine(angle=0, pos=o.price_open, pen=pg.mkPen(color, width=2, style=Qt.DashLine))
                 self.plot.addItem(line)
                 self.entry_lines.append(line)
+                # 挂单拖拽按钮：拖动改挂单价格，松手生效
+                order_name = {2: "买限价", 3: "卖限价", 4: "买止损", 5: "卖止损"}.get(o.type, "挂单")
+                SLTPButton(line, prefix=f"{order_name} {o.volume}",
+                           move_line=True,
+                           on_finish=lambda price, oo=o: self._modify_order(oo.ticket, price),
+                           position=0.95, color=color, fill="#1a1a1a",
+                           anchors=[(1, 0.5), (1, 0.5)])
         except Exception:
             pass
 
@@ -1166,6 +1173,12 @@ class ChartWindow(QMdiSubWindow):
         r = self.trader.set_sl_tp(ticket, sl, tp)
         self._msg(f"取消{'止损' if role == 'sl' else '止盈'} {'✓' if r.ok else '✗'} {r.retcode_text}")
         QTimer.singleShot(0, self.refresh_positions)   # 延迟重绘，避免销毁正在点击的标签
+
+    def _modify_order(self, ticket, price):
+        """拖动挂单按钮松手：修改挂单价格。"""
+        r = self.trader.modify_pending(ticket, price)
+        self._msg(f"改挂单 {'✓' if r.ok else '✗'} {r.retcode_text}")
+        QTimer.singleShot(0, self.refresh_positions)
 
     def refresh_deals(self):
         for item in self.deal_items:
@@ -1591,6 +1604,24 @@ class ReplayChartWindow(QMdiSubWindow):
         self._marker_signature = None
         QTimer.singleShot(0, self.refresh)
 
+    def _modify_order(self, ticket, price):
+        """拖动挂单按钮松手：修改模拟挂单价格。"""
+        mid = self.engine.current_mid()
+        ok = False
+        for o in self.engine.account.orders:
+            if o.ticket != ticket:
+                continue
+            # 方向校验：买限价须在现价下方，卖限价须在现价上方
+            invalid = (o.is_buy and price >= mid) or ((not o.is_buy) and price <= mid)
+            if not invalid:
+                self.engine.add_action({"type": "modify_order", "ticket": ticket, "price": price})
+                ok = True
+            break
+        self._marker_signature = None
+        QTimer.singleShot(0, self.refresh)
+        if not ok:
+            QApplication.beep()
+
     def _show_context_menu(self, pos):
         if getattr(self.vb, "_suppress_context", False):
             self.vb._suppress_context = False   # 矩形菜单已弹出，跳过挂单菜单
@@ -1718,6 +1749,12 @@ class ReplayChartWindow(QMdiSubWindow):
             line.setZValue(2)
             self.plot.addItem(line, ignoreBounds=True)
             self.pos_lines.append(line)
+            # 挂单拖拽按钮：拖动改挂单价格，松手生效
+            SLTPButton(line, prefix=f"{'买限价' if o.is_buy else '卖限价'} {o.volume}",
+                       move_line=True,
+                       on_finish=lambda price, oo=o: self._modify_order(oo.ticket, price),
+                       position=0.95, color=color, fill="#1a1a1a",
+                       anchors=[(1, 0.5), (1, 0.5)])
         for p, exit_price, profit, close_time in acc.deals:
             is_long = p.is_long
             color = "#00ff00" if is_long else "#ff0000"

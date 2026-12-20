@@ -108,6 +108,14 @@ class PaperAccount:
     def cancel(self, ticket):
         self.orders = [o for o in self.orders if o.ticket != ticket]
 
+    def modify_order(self, ticket, price):
+        """修改挂单价格（模拟）。"""
+        for o in self.orders:
+            if o.ticket == ticket:
+                o.price = price
+                return True
+        return False
+
     def set_sl_tp(self, ticket, sl, tp):
         for p in self.positions:
             if p.ticket == ticket:
@@ -210,6 +218,8 @@ class ReplayEngine:
             acc.sell_stop(self.symbol, vol, action["price"], sl, tp)
         elif t == "set_sl_tp":
             acc.set_sl_tp(action["ticket"], sl, tp)
+        elif t == "modify_order":
+            acc.modify_order(action["ticket"], action["price"])
 
     def add_action(self, action):
         """记录一次手动操作并立即应用到当前账户。"""
