@@ -652,16 +652,20 @@ class ActivityCurveItem(pg.GraphicsObject):
 
 
 class PositionArrowItem(pg.GraphicsObject):
-    """持仓箭头：从入场价指向本持仓的 SL / TP 价位（固定在视图右侧比例 x 处）。"""
+    """持仓箭头：从入场价指向本持仓的 SL / TP 价位（视图右侧固定比例 x，多个持仓错开）。"""
 
     X_FRAC = 0.995
+    STAGGER = 0.008    # 多个持仓横向错开的比例（避免箭头重叠）
 
-    def __init__(self, entry, sl, tp, color):
+    def __init__(self, entry, sl, tp, color, x_frac=None):
         super().__init__()
         self.entry = float(entry)
         self.sl = float(sl or 0.0)
         self.tp = float(tp or 0.0)
-        self.color = QColor(color)
+        self.x_frac = float(self.X_FRAC if x_frac is None else x_frac)
+        c = QColor(color)
+        c.setAlpha(150)      # 颜色淡一点
+        self.color = c
         self._rect = QRectF()
         self.setZValue(1.0)
 
@@ -679,8 +683,8 @@ class PositionArrowItem(pg.GraphicsObject):
             ys.append(self.sl)
         if self.tp > 0:
             ys.append(self.tp)
-        x = xr[0] + w * self.X_FRAC
-        dx = max(w * 0.006, 1e-9)
+        x = xr[0] + w * self.x_frac
+        dx = max(w * 0.004, 1e-9)
         pad = max(h * 0.03, 1e-9)
         self.prepareGeometryChange()
         self._rect = QRectF(x - dx, min(ys) - pad, 2 * dx, (max(ys) - min(ys)) + 2 * pad)
@@ -698,10 +702,10 @@ class PositionArrowItem(pg.GraphicsObject):
         h = yr[1] - yr[0]
         if w <= 0 or h <= 0:
             return
-        x = xr[0] + w * self.X_FRAC
-        head_h = h * 0.012
-        head_w = w * 0.003
-        p.setPen(pg.mkPen(self.color, width=1.6))
+        x = xr[0] + w * self.x_frac
+        head_h = h * 0.006      # 箭头小一点
+        head_w = w * 0.0018
+        p.setPen(pg.mkPen(self.color, width=1.0))
         p.setBrush(pg.mkBrush(self.color))
         for target in (self.sl, self.tp):
             if target <= 0:
@@ -1143,6 +1147,7 @@ class ChartWindow(QMdiSubWindow):
         show_long = self.long_only.isChecked()
         show_short = self.short_only.isChecked()
         try:
+            pos_i = 0
             for p in self.trader.positions():
                 is_long = p.type == 0
                 if show_long and not show_short and not is_long:
@@ -1181,13 +1186,15 @@ class ChartWindow(QMdiSubWindow):
                                             anchors=[(1, 0.5), (1, 0.5)])
                 self.plot.addItem(line)
                 self.entry_lines.append(line)
-                # 指向箭头：入场价 → 本单的 SL / TP（多单时区分归属）
+                # 指向箭头：入场价 → 本单的 SL / TP（多单时区分归属，按持仓错开 x）
                 if p.sl > 0 or p.tp > 0:
-                    ar = PositionArrowItem(entry, p.sl, p.tp, color)
+                    ar = PositionArrowItem(entry, p.sl, p.tp, color,
+                                           x_frac=PositionArrowItem.X_FRAC - pos_i * PositionArrowItem.STAGGER)
                     self.plot.addItem(ar, ignoreBounds=True)
                     ar.update_geom()
                     self.entry_lines.append(ar)
                     self.arrow_items.append(ar)
+                    pos_i += 1
                 # SL 按钮（未设置才显示，挂在入场线上，拖动设置）
                 if p.sl <= 0:
                     SLTPButton(line, prefix="SL",
@@ -1802,6 +1809,7 @@ class ReplayChartWindow(QMdiSubWindow):
         show_short = self.short_only.isChecked()
         mid = self.engine.current_mid()
         cs = acc.contract_size
+        pos_i = 0
         for p in acc.positions:
             if show_long and not show_short and not p.is_long:
                 continue   # 只做多：跳过多空
@@ -1841,14 +1849,16 @@ class ReplayChartWindow(QMdiSubWindow):
             line.setZValue(2)
             self.plot.addItem(line, ignoreBounds=True)
             self.pos_lines.append(line)
-            # 指向箭头：入场价 → 本单的 SL / TP（多单时区分归属）
+            # 指向箭头：入场价 → 本单的 SL / TP（多单时区分归属，按持仓错开 x）
             if p.sl > 0 or p.tp > 0:
-                ar = PositionArrowItem(p.price_open, p.sl, p.tp, color)
+                ar = PositionArrowItem(p.price_open, p.sl, p.tp, color,
+                                       x_frac=PositionArrowItem.X_FRAC - pos_i * PositionArrowItem.STAGGER)
                 ar.setZValue(2)
                 self.plot.addItem(ar, ignoreBounds=True)
                 ar.update_geom()
                 self.pos_lines.append(ar)
                 self.arrow_items.append(ar)
+                pos_i += 1
             # SL 按钮（未设置才显示，拖动设置）
             if p.sl <= 0:
                 SLTPButton(line, prefix="SL",
