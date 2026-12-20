@@ -734,6 +734,22 @@ class PositionArrowItem(pg.GraphicsObject):
 class ChartWindow(QMdiSubWindow):
     """单个品种的纯价格路径子窗口（缩放/平移由 pyqtgraph 内置）。"""
 
+    def moveEvent(self, ev):
+        super().moveEvent(ev)
+        self._clamp_to_mdi()
+
+    def _clamp_to_mdi(self):
+        """自由窗口模式下把窗口限制在 MDI 可视区域内，不允许拖出边界。"""
+        area = self.mdiArea()
+        if area is None or self.isMaximized() or self.isMinimized():
+            return
+        vr = area.viewport().rect()
+        g = self.geometry()
+        nx = min(max(g.x(), 0), max(0, vr.width() - g.width()))
+        ny = min(max(g.y(), 0), max(0, vr.height() - g.height()))
+        if nx != g.x() or ny != g.y():
+            self.move(nx, ny)
+
     def __init__(self, manager, symbol, notify=None, get_volume=None, add_alert=None, get_alerts=None):
         super().__init__()
         self.manager = manager
@@ -1396,6 +1412,21 @@ class ReplayChartWindow(QMdiSubWindow):
             except Exception:
                 pass
         super().closeEvent(ev)
+
+    def moveEvent(self, ev):
+        super().moveEvent(ev)
+        self._clamp_to_mdi()
+
+    def _clamp_to_mdi(self):
+        area = self.mdiArea()
+        if area is None or self.isMaximized() or self.isMinimized():
+            return
+        vr = area.viewport().rect()
+        g = self.geometry()
+        nx = min(max(g.x(), 0), max(0, vr.width() - g.width()))
+        ny = min(max(g.y(), 0), max(0, vr.height() - g.height()))
+        if nx != g.x() or ny != g.y():
+            self.move(nx, ny)
 
     def __init__(self, engine):
         super().__init__()
@@ -2066,7 +2097,27 @@ class MainWindow(QMainWindow):
             self.mdi.setViewMode(QMdiArea.ViewMode.TabbedView)
         else:
             self.mdi.setViewMode(QMdiArea.ViewMode.SubWindowView)
-            self.mdi.tileSubWindows()   # 自由窗口模式：先平铺，避免旧几何尺寸过大
+            self._arrange_subwindows()
+
+    def _arrange_subwindows(self):
+        """自由窗口模式：窗口比 MDI 区域小一圈并错开，横竖都能拖得动。"""
+        area = self.mdi
+        vp = area.viewport().rect()
+        vw, vh = vp.width(), vp.height()
+        wins = [w for w in area.subWindowList() if not w.isMinimized()]
+        if not wins or vw < 50 or vh < 50:
+            return
+        w = min(max(int(vw * 0.62), 360), max(200, vw - 16))
+        h = min(max(int(vh * 0.66), 260), max(150, vh - 16))
+        for i, win in enumerate(wins):
+            if win.isMaximized():
+                win.showNormal()
+            hint = win.minimumSizeHint()
+            ww = min(max(w, hint.width()), vw)
+            hh = min(max(h, hint.height()), vh)
+            x = min(8 + i * 28, max(0, vw - ww))
+            y = min(8 + i * 28, max(0, vh - hh))
+            win.setGeometry(x, y, ww, hh)
 
     def _tile_windows(self):
         if self.act_tabbed.isChecked():
