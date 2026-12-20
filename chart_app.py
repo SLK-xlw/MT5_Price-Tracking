@@ -663,6 +663,8 @@ class ChartWindow(QMdiSubWindow):
         self.get_alerts = get_alerts
         self.times_msc = None
         self.prices = None
+        self.last_bid = None
+        self.last_ask = None
         self._backfilling = False
         self.setWindowTitle(symbol)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
@@ -682,8 +684,13 @@ class ChartWindow(QMdiSubWindow):
         self.curve = self.plot.plot([], [], pen=pg.mkPen("#4da6ff", width=1))
         self.curve.setDownsampling(auto=True, method="peak")
         self.curve.setClipToView(True)
-        self.price_line = pg.InfiniteLine(angle=0, pen=pg.mkPen("#ffff00", width=2))
-        self.plot.addItem(self.price_line)
+        # 实时最佳买卖线：买价(bid) 青 / 卖价(ask) 橙
+        self.bid_line = pg.InfiniteLine(angle=0, pen=pg.mkPen("#00e5ff", width=2))
+        self.ask_line = pg.InfiniteLine(angle=0, pen=pg.mkPen("#ff9100", width=2))
+        self.plot.addItem(self.bid_line)
+        self.plot.addItem(self.ask_line)
+        self.bid_line.setVisible(False)
+        self.ask_line.setVisible(False)
         self.v_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#808080", style=Qt.DashLine))
         self.h_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#808080", style=Qt.DashLine))
         self.v_line.setVisible(False)
@@ -782,13 +789,19 @@ class ChartWindow(QMdiSubWindow):
                 ask = ticks["ask"].astype(np.float64)
                 self.times_msc = tm
                 self.prices = (bid + ask) / 2.0
+                self.last_bid = float(bid[-1])
+                self.last_ask = float(ask[-1])
                 self.manager.save_ticks(self.symbol, ticks, overwrite=True)
             else:
                 self.times_msc = None
                 self.prices = None
+                self.last_bid = None
+                self.last_ask = None
         except Exception as e:
             self.times_msc = None
             self.prices = None
+            self.last_bid = None
+            self.last_ask = None
             self.plot.setTitle(f"{self.symbol} 加载失败: {e}")
         self.redraw()
         self.refresh_day_separators()
@@ -810,6 +823,8 @@ class ChartWindow(QMdiSubWindow):
                 if len(tm):
                     self.times_msc = np.concatenate([self.times_msc, tm])
                     self.prices = np.concatenate([self.prices, mid])
+                    self.last_bid = float(bid[keep][-1])
+                    self.last_ask = float(ask[keep][-1])
                     self.redraw()
                     try:
                         self.manager.save_ticks(self.symbol, new, overwrite=False)
@@ -825,8 +840,13 @@ class ChartWindow(QMdiSubWindow):
         x = (self.times_msc - SERVER_OFFSET_MS) / 1000.0
         y = self.prices
         self.curve.setData(x, y)
-        self.price_line.setPos(float(y[-1]))
-        self.plot.setTitle(f"{self.symbol}   {len(self.times_msc)} tick   最新 {y[-1]:.2f}")
+        if self.last_bid is not None and self.last_ask is not None:
+            self.bid_line.setPos(self.last_bid)
+            self.ask_line.setPos(self.last_ask)
+            self.bid_line.setVisible(True)
+            self.ask_line.setVisible(True)
+        quote = f"   买 {self.last_bid:.2f} / 卖 {self.last_ask:.2f}" if self.last_bid is not None else ""
+        self.plot.setTitle(f"{self.symbol}   {len(self.times_msc)} tick   最新 {y[-1]:.2f}{quote}")
         if self.density_cb.isChecked():
             self._compute_density_data()
             self._refresh_density_bars()
@@ -1317,9 +1337,13 @@ class ReplayChartWindow(QMdiSubWindow):
         self.cursor = pg.InfiniteLine(angle=90, pen=pg.mkPen("#ffeb3b", width=1))
         self.cursor.setZValue(2)
         self.plot.addItem(self.cursor, ignoreBounds=True)
-        self.price_line = pg.InfiniteLine(angle=0, pen=pg.mkPen("#ffff00", width=2))
-        self.price_line.setZValue(2)
-        self.plot.addItem(self.price_line, ignoreBounds=True)
+        # 实时最佳买卖线：买价(bid) 青 / 卖价(ask) 橙
+        self.bid_line = pg.InfiniteLine(angle=0, pen=pg.mkPen("#00e5ff", width=2))
+        self.ask_line = pg.InfiniteLine(angle=0, pen=pg.mkPen("#ff9100", width=2))
+        self.bid_line.setZValue(2)
+        self.ask_line.setZValue(2)
+        self.plot.addItem(self.bid_line, ignoreBounds=True)
+        self.plot.addItem(self.ask_line, ignoreBounds=True)
         self.v_line = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#808080", style=Qt.DashLine))
         self.h_line = pg.InfiniteLine(angle=0, movable=False, pen=pg.mkPen("#808080", style=Qt.DashLine))
         self.v_line.setZValue(2)
@@ -1607,7 +1631,10 @@ class ReplayChartWindow(QMdiSubWindow):
         self.mask.setRegion([current_x, float(self.full_x[-1])])
         self.cursor.setPos(current_x)
         mid = eng.current_mid()
-        self.price_line.setPos(mid)
+        bid = float(eng.bids[idx])
+        ask = float(eng.asks[idx])
+        self.bid_line.setPos(bid)
+        self.ask_line.setPos(ask)
         acc = eng.account
         sig = self._marker_sig(acc)
         if sig != self._marker_signature:   # 只在持仓/挂单/成交变化时重建标记
@@ -1617,7 +1644,7 @@ class ReplayChartWindow(QMdiSubWindow):
             self._refresh_density_bars()   # 活跃度也只画到当前回放位置
         if self.width_cb.isChecked():
             self._update_activity_curve()   # 线宽活跃度同样只到当前回放位置
-        self.plot.setTitle(f"{eng.symbol} 回放  {idx + 1}/{eng.n} tick  价格 {mid:.2f}")
+        self.plot.setTitle(f"{eng.symbol} 回放  {idx + 1}/{eng.n} tick  价格 {mid:.2f}   买 {bid:.2f} / 卖 {ask:.2f}")
 
     def _rebuild_markers(self, acc):
         for l in self.pos_lines:
