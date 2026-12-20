@@ -527,10 +527,14 @@ def compute_density(times_sec):
 
 
 class ActivityCurveItem(pg.GraphicsObject):
-    """价格路径：按 5 秒桶活跃度调节线宽/透明度（密集段粗亮，稀疏段细淡）。"""
+    """价格路径：按 5 秒桶活跃度调节线宽/透明度（密集段粗亮，稀疏段细淡）。
 
-    LEVELS = (0.16, 0.4, 0.7)                                  # 活跃度阈值 -> 4 档
-    STYLES = ((1.0, 70), (1.8, 150), (2.6, 215), (3.6, 255))   # (线宽 px, alpha)
+    档位按「该桶 tick 数 / 该品种桶均值」的倍率划分，而不是按全期最大值，
+    这样整体不活跃的品种也不会被压成全透明。
+    """
+
+    LEVELS = (0.5, 1.5, 3.0)                                    # 相对品种均值的倍率阈值 -> 4 档
+    STYLES = ((1.0, 90), (1.8, 150), (2.6, 215), (3.6, 255))   # (线宽 px, alpha)
 
     def __init__(self):
         super().__init__()
@@ -992,7 +996,10 @@ class ChartWindow(QMdiSubWindow):
         start = float(centers[0]) - self._density_width / 2.0
         bidx = ((x - start) / self._density_width).astype(np.int32)
         np.clip(bidx, 0, len(self._density_norm) - 1, out=bidx)
-        tier_bucket = np.digitize(self._density_norm, ActivityCurveItem.LEVELS).astype(np.int8)
+        norm = self._density_norm
+        mean_c = float(np.mean(norm)) if len(norm) else 0.0
+        ratio = norm / mean_c if mean_c > 0 else norm   # 相对品种均值的倍率
+        tier_bucket = np.digitize(ratio, ActivityCurveItem.LEVELS).astype(np.int8)
         if self._act_curve is None:
             self._act_curve = ActivityCurveItem()
             self.plot.addItem(self._act_curve, ignoreBounds=True)
@@ -1500,7 +1507,9 @@ class ReplayChartWindow(QMdiSubWindow):
             return
         nb = len(self._density_full_counts)
         tier_bucket = np.zeros(nb, dtype=np.int8)
-        tier_bucket[:len(norm)] = np.digitize(norm, ActivityCurveItem.LEVELS)
+        mean_c = float(np.mean(norm)) if len(norm) else 0.0
+        ratio = norm / mean_c if mean_c > 0 else norm   # 相对品种（已见部分）均值的倍率
+        tier_bucket[:len(norm)] = np.digitize(ratio, ActivityCurveItem.LEVELS)
         if self._act_curve is None:
             self._act_curve = ActivityCurveItem()
             self.plot.addItem(self._act_curve, ignoreBounds=True)
