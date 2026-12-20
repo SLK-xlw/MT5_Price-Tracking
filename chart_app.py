@@ -728,10 +728,10 @@ class ChartWindow(QMdiSubWindow):
         self.half_btn.clicked.connect(self._half_volume)
         strip_lay.addWidget(self.half_btn)
         self.long_only = QCheckBox("只做多")
-        self.long_only.toggled.connect(self._on_filter_changed)
+        self.long_only.toggled.connect(self._on_long_only_toggled)
         strip_lay.addWidget(self.long_only)
         self.short_only = QCheckBox("只做空")
-        self.short_only.toggled.connect(self._on_filter_changed)
+        self.short_only.toggled.connect(self._on_short_only_toggled)
         strip_lay.addWidget(self.short_only)
         self.rect_btn = QPushButton("画矩形")
         self.rect_btn.setCheckable(True)
@@ -1027,6 +1027,16 @@ class ChartWindow(QMdiSubWindow):
         self._act_curve.set_data(x, self.prices, bidx, tier_bucket)
         self.curve.setVisible(False)
 
+    def _on_long_only_toggled(self, checked):
+        if checked and self.short_only.isChecked():
+            self.short_only.setChecked(False)   # 只做多 / 只做空 互斥
+        self._on_filter_changed()
+
+    def _on_short_only_toggled(self, checked):
+        if checked and self.long_only.isChecked():
+            self.long_only.setChecked(False)    # 只做多 / 只做空 互斥
+        self._on_filter_changed()
+
     def _on_filter_changed(self):
         self.refresh_positions()
 
@@ -1121,7 +1131,7 @@ class ChartWindow(QMdiSubWindow):
                 self.entry_lines.append(line)
                 # 挂单拖拽按钮：拖动改挂单价格，松手生效
                 order_name = {2: "买限价", 3: "卖限价", 4: "买止损", 5: "卖止损"}.get(o.type, "挂单")
-                SLTPButton(line, prefix=f"{order_name} {o.volume}",
+                SLTPButton(line, prefix=f"{order_name} {o.volume_current}",
                            move_line=True,
                            on_finish=lambda price, oo=o: self._modify_order(oo.ticket, price),
                            position=0.95, color=color, fill="#1a1a1a",
@@ -1317,10 +1327,10 @@ class ReplayChartWindow(QMdiSubWindow):
         self.half_btn.clicked.connect(self._half_volume)
         strip_lay.addWidget(self.half_btn)
         self.long_only = QCheckBox("只做多")
-        self.long_only.toggled.connect(self._on_filter_changed)
+        self.long_only.toggled.connect(self._on_long_only_toggled)
         strip_lay.addWidget(self.long_only)
         self.short_only = QCheckBox("只做空")
-        self.short_only.toggled.connect(self._on_filter_changed)
+        self.short_only.toggled.connect(self._on_short_only_toggled)
         strip_lay.addWidget(self.short_only)
         self.rect_btn = QPushButton("画矩形")
         self.rect_btn.setCheckable(True)
@@ -1556,6 +1566,16 @@ class ReplayChartWindow(QMdiSubWindow):
         else:
             self._act_curve.set_bucket_tier(tier_bucket)   # 只更新档位，x/y 不动
         self.curve.setVisible(False)
+
+    def _on_long_only_toggled(self, checked):
+        if checked and self.short_only.isChecked():
+            self.short_only.setChecked(False)   # 只做多 / 只做空 互斥
+        self._on_filter_changed()
+
+    def _on_short_only_toggled(self, checked):
+        if checked and self.long_only.isChecked():
+            self.long_only.setChecked(False)    # 只做多 / 只做空 互斥
+        self._on_filter_changed()
 
     def _on_filter_changed(self):
         self._marker_signature = None   # 强制重建标记，应用过滤
