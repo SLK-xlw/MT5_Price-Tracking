@@ -13,6 +13,7 @@ from .session import (
     account_info,
     current_tick,
     is_trading_allowed,
+    terminal_trade_allowed,
 )
 from .collector import Tick, TickCollector, DEFAULT_DATA_DIR
 from .trader import OrderResult, Trader, RETCODE_TEXT
@@ -31,4 +32,5 @@ __all__ = [
     "account_info",
     "current_tick",
     "is_trading_allowed",
+    "terminal_trade_allowed",
 ]

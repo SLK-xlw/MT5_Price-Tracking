@@ -45,3 +45,9 @@ def is_trading_allowed():
     ti = mt5.terminal_info()
     ai = mt5.account_info()
     return bool(ti and ai and ti.trade_allowed and ai.trade_allowed)
+
+
+def terminal_trade_allowed():
+    """终端是否打开了「算法交易」开关（False 时 order_send 会被拒 10027）。"""
+    ti = mt5.terminal_info()
+    return bool(ti and ti.trade_allowed)

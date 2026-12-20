@@ -28,6 +28,7 @@ import pyqtgraph as pg
 
 from mt5bridge.manager import SymbolManager
 from mt5bridge.trader import Trader
+from mt5bridge import session
 from replay import PaperAccount, ReplayEngine
 
 POLL_MS = 100
@@ -1823,7 +1824,10 @@ class MainWindow(QMainWindow):
     def _refresh_status(self):
         acc = self.manager.account()
         if acc is not None:
-            self.status_label.setText(f"账户 {acc.login}  连接 ✓")
+            if session.terminal_trade_allowed():
+                self.status_label.setText(f"账户 {acc.login}  连接 ✓")
+            else:
+                self.status_label.setText(f"账户 {acc.login}  连接 ✓  ⚠ 算法交易未开启（下单会失败：请在 MT5 终端点开「算法交易」按钮）")
         else:
             self.status_label.setText("未连接 MT5（请确认终端已登录）")
 
