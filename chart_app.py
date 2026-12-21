@@ -2394,10 +2394,15 @@ class MainWindow(QMainWindow):
         self._close_all_side(False)
 
     def _close_all_side(self, is_long):
-        """全部多平 / 全部空平：平掉账户内该方向的所有持仓。"""
-        pos = [p for p in self.manager.all_positions() if (p.type == 0) == is_long]
+        """全部多平 / 全部空平：只平当前图表品种的该方向持仓（不是全账户）。"""
+        cw = self._active_chart()
+        if cw is None:
+            return
+        sym = cw.symbol
+        pos = [p for p in self.manager.all_positions()
+               if p.symbol == sym and (p.type == 0) == is_long]
         if not pos:
-            self.statusBar().showMessage("无该方向持仓", 3000)
+            self.statusBar().showMessage(f"{sym} 无该方向持仓", 3000)
             return
         ok = 0
         for p in pos:
@@ -2407,7 +2412,7 @@ class MainWindow(QMainWindow):
                     ok += 1
             except Exception:
                 pass
-        self.statusBar().showMessage(f"全部{'多' if is_long else '空'}平 {ok}/{len(pos)}", 5000)
+        self.statusBar().showMessage(f"{sym} 全部{'多' if is_long else '空'}平 {ok}/{len(pos)}", 5000)
         for cw in self.charts.values():
             try:
                 cw.refresh_positions()
