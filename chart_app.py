@@ -2640,7 +2640,7 @@ class MainWindow(QMainWindow):
         btn = QPushButton("×")
         btn.setFixedSize(26, 22)
         btn.setStyleSheet("QPushButton { color: #ffffff; background-color: #d64541; "
-                          "border: none; border-radius: 4px; font-size: 14px; font-weight: bold; }")
+                          "border: none; border-radius: 4px; font-size: 14px; font-weight: bold; padding: 0px; }")
         btn.setToolTip("平仓/撤单")
         btn.clicked.connect(lambda checked=False, tk=ticket, od=is_order: self._close_ticket(tk, od))
         self.pos_table.setCellWidget(r, 8, btn)
@@ -2738,7 +2738,7 @@ class MainWindow(QMainWindow):
             btn = QPushButton("×")
             btn.setFixedSize(26, 22)
             btn.setStyleSheet("QPushButton { color: #ffffff; background-color: #d64541; "
-                              "border: none; border-radius: 4px; font-size: 14px; font-weight: bold; }")
+                              "border: none; border-radius: 4px; font-size: 14px; font-weight: bold; padding: 0px; }")
             btn.setToolTip("删除预警")
             btn.clicked.connect(lambda checked=False, idx=i: self.remove_alert(idx))
             self.alert_table.setCellWidget(r, 3, btn)
