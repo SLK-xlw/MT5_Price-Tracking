@@ -443,7 +443,7 @@ class SLTPButton(pg.InfLineLabel):
     """SL/TP 控制标签：拖动设置/调整，点击取消。"""
 
     def __init__(self, line, prefix="SL", profit_fn=None, volume=0.0, detail=False,
-                 move_line=False, on_finish=None, on_cancel=None, **kwds):
+                 move_line=False, on_finish=None, on_cancel=None, color_by_profit=False, **kwds):
         self.prefix = prefix
         self.profit_fn = profit_fn
         self.volume = volume
@@ -451,6 +451,7 @@ class SLTPButton(pg.InfLineLabel):
         self.move_line = move_line
         self.on_finish = on_finish
         self.on_cancel = on_cancel
+        self.color_by_profit = color_by_profit   # 标签文字颜色随浮盈亏：盈利绿 / 亏损红
         self._last_price = None
         kwds.setdefault("movable", True)
         super().__init__(line, text="", **kwds)
@@ -462,10 +463,21 @@ class SLTPButton(pg.InfLineLabel):
             return f"× {self.volume} {self.prefix}"
         return self.prefix
 
+    def _apply_profit_color(self, price):
+        if not self.color_by_profit or self.profit_fn is None:
+            return
+        try:
+            pv = float(self.profit_fn(price))
+        except Exception:
+            return
+        self.setColor("#00e676" if pv >= 0 else "#ff5252")
+
     def valueChanged(self):
         if not self.isVisible():
             return
-        self.setText(self._text_for(self.line.value()))
+        price = self.line.value()
+        self.setText(self._text_for(price))
+        self._apply_profit_color(price)
         self.updatePosition()
 
     def mouseDragEvent(self, ev):
@@ -488,6 +500,7 @@ class SLTPButton(pg.InfLineLabel):
                     self.line.setValue(self._last_price)   # 实时移动线（跟随鼠标）
                 else:
                     self.setText(self._text_for(self._last_price))
+                    self._apply_profit_color(self._last_price)
                     self.updatePosition()
             if ev.isFinish():
                 self.moving = False
@@ -1214,7 +1227,7 @@ class ChartWindow(QMdiSubWindow):
                 if p.sl > 0:
                     sl = pg.InfiniteLine(angle=0, pos=p.sl, pen=pg.mkPen("#ff5252", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
                     SLTPButton(sl, prefix="SL", profit_fn=lambda price, pp=p: self._pos_profit(pp, price),
-                               volume=p.volume, detail=True, move_line=True,
+                               volume=p.volume, detail=True, move_line=True, color_by_profit=True,
                                on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "sl", price),
                                on_cancel=lambda pp=p: self._cancel_sltp(pp.ticket, "sl"),
                                position=0.975, color="#ff5252", fill="#1a1a1a",
@@ -1225,7 +1238,7 @@ class ChartWindow(QMdiSubWindow):
                 if p.tp > 0:
                     tp = pg.InfiniteLine(angle=0, pos=p.tp, pen=pg.mkPen("#00e676", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
                     SLTPButton(tp, prefix="TP", profit_fn=lambda price, pp=p: self._pos_profit(pp, price),
-                               volume=p.volume, detail=True, move_line=True,
+                               volume=p.volume, detail=True, move_line=True, color_by_profit=True,
                                on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "tp", price),
                                on_cancel=lambda pp=p: self._cancel_sltp(pp.ticket, "tp"),
                                position=0.99, color="#00e676", fill="#1a1a1a",
@@ -1234,9 +1247,13 @@ class ChartWindow(QMdiSubWindow):
                     self.entry_lines.append(tp)
                 # 入场订单线（实线）+ 标签栏：× 手数 浮盈（可点击平仓）
                 line = pg.InfiniteLine(angle=0, pos=entry, pen=pg.mkPen(color, width=2))
-                line.label = ClickableLabel(line, text=self._order_label(p),
+                tk = self.manager.current_tick(self.symbol)
+                cur = (float(tk.bid) + float(tk.ask)) / 2.0 if tk else p.price_open
+                pnl = self._pos_profit(p, cur)
+                lbl_color = "#00e676" if pnl >= 0 else "#ff5252"   # 浮盈绿 / 浮亏红
+                line.label = ClickableLabel(line, text=f"× {p.volume} {pnl:+.2f}",
                                             on_click=lambda pp=p: self._close_position_by_ticket(pp.ticket),
-                                            position=0.95, color=color, fill="#1a1a1a",
+                                            position=0.95, color=lbl_color, fill="#1a1a1a",
                                             anchors=[(1, 0.5), (1, 0.5)])
                 self.plot.addItem(line)
                 self.entry_lines.append(line)
@@ -1925,7 +1942,7 @@ class ReplayChartWindow(QMdiSubWindow):
             if p.sl > 0:
                 sl = pg.InfiniteLine(angle=0, pos=p.sl, pen=pg.mkPen("#ff5252", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
                 SLTPButton(sl, prefix="SL", profit_fn=lambda price, pp=p, ccs=cs: pp.floating_profit(price, ccs),
-                           volume=p.volume, detail=True, move_line=True,
+                           volume=p.volume, detail=True, move_line=True, color_by_profit=True,
                            on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "sl", price),
                            on_cancel=lambda pp=p: self._cancel_sltp(pp.ticket, "sl"),
                            position=0.975, color="#ff5252", fill="#1a1a1a",
@@ -1937,7 +1954,7 @@ class ReplayChartWindow(QMdiSubWindow):
             if p.tp > 0:
                 tp = pg.InfiniteLine(angle=0, pos=p.tp, pen=pg.mkPen("#00e676", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
                 SLTPButton(tp, prefix="TP", profit_fn=lambda price, pp=p, ccs=cs: pp.floating_profit(price, ccs),
-                           volume=p.volume, detail=True, move_line=True,
+                           volume=p.volume, detail=True, move_line=True, color_by_profit=True,
                            on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "tp", price),
                            on_cancel=lambda pp=p: self._cancel_sltp(pp.ticket, "tp"),
                            position=0.99, color="#00e676", fill="#1a1a1a",
@@ -1947,9 +1964,11 @@ class ReplayChartWindow(QMdiSubWindow):
                 self.pos_lines.append(tp)
             # 入场线 + 可点击标签：× 手数 浮盈（点击平仓）
             line = pg.InfiniteLine(angle=0, pos=p.price_open, pen=pg.mkPen(color, width=2))
-            line.label = ClickableLabel(line, text=f"× {p.volume} {p.floating_profit(mid, cs):+.2f}",
+            pnl = p.floating_profit(mid, cs)
+            lbl_color = "#00e676" if pnl >= 0 else "#ff5252"   # 浮盈绿 / 浮亏红
+            line.label = ClickableLabel(line, text=f"× {p.volume} {pnl:+.2f}",
                                         on_click=lambda pp=p: self._close_position(pp.ticket),
-                                        position=0.95, color=color, fill="#1a1a1a",
+                                        position=0.95, color=lbl_color, fill="#1a1a1a",
                                         anchors=[(1, 0.5), (1, 0.5)])
             line.setZValue(2)
             self.plot.addItem(line, ignoreBounds=True)
@@ -2639,8 +2658,8 @@ class MainWindow(QMainWindow):
             self.pos_table.setItem(r, c, item)
         btn = QPushButton("×")
         btn.setFixedSize(26, 22)
-        btn.setStyleSheet("QPushButton { color: #ffffff; background-color: #d64541; "
-                          "border: none; border-radius: 4px; font-size: 14px; font-weight: bold; padding: 0px; }")
+        btn.setStyleSheet("QPushButton { color: #cfcfcf; background-color: transparent; "
+                          "border: none; font-size: 15px; font-weight: bold; padding: 0px; } QPushButton:hover { color: #ff5252; }")
         btn.setToolTip("平仓/撤单")
         btn.clicked.connect(lambda checked=False, tk=ticket, od=is_order: self._close_ticket(tk, od))
         self.pos_table.setCellWidget(r, 8, btn)
@@ -2737,8 +2756,8 @@ class MainWindow(QMainWindow):
                 self.alert_table.setItem(r, c, item)
             btn = QPushButton("×")
             btn.setFixedSize(26, 22)
-            btn.setStyleSheet("QPushButton { color: #ffffff; background-color: #d64541; "
-                              "border: none; border-radius: 4px; font-size: 14px; font-weight: bold; padding: 0px; }")
+            btn.setStyleSheet("QPushButton { color: #cfcfcf; background-color: transparent; "
+                              "border: none; font-size: 15px; font-weight: bold; padding: 0px; } QPushButton:hover { color: #ff5252; }")
             btn.setToolTip("删除预警")
             btn.clicked.connect(lambda checked=False, idx=i: self.remove_alert(idx))
             self.alert_table.setCellWidget(r, 3, btn)
