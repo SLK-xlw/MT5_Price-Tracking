@@ -15,14 +15,14 @@ from datetime import datetime, timezone, timedelta
 
 import numpy as np
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate, QPointF
-from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen, QPolygonF
+from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate, QPointF, QEvent, QPoint
+from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen, QPolygonF, QCursor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QListWidget, QPushButton, QMdiArea, QMdiSubWindow, QDockWidget, QToolBar,
     QSizePolicy, QMenu, QMenuBar, QTableWidget, QTableWidgetItem, QHeaderView,
     QDoubleSpinBox, QTabWidget, QSpinBox, QComboBox, QSlider, QStyleOptionSlider, QStyle, QCheckBox, QDateEdit,
-    QGraphicsRectItem, QGraphicsItem,
+    QGraphicsRectItem, QGraphicsItem, QTabBar,
 )
 import pyqtgraph as pg
 
@@ -750,6 +750,30 @@ class ChartWindow(QMdiSubWindow):
         if nx != g.x() or ny != g.y():
             self.move(nx, ny)
 
+    def _on_strip_context_menu(self, pos):
+        # 已脱离成独立窗口时：右击顶部工具条 → 复原（停靠回标签页）
+        if self.mdiArea() is not None:
+            return
+        menu = QMenu(self)
+        act = menu.addAction("复原（停靠回主窗口标签页）")
+        chosen = menu.exec(self.sender().mapToGlobal(pos))
+        if chosen == act:
+            mw = getattr(self, "_mainwin", None)
+            if mw is not None:
+                mw._redock_subwindow(self)
+
+    def contextMenuEvent(self, ev):
+        # 独立窗口：空白处右击也能「复原」（图内右键菜单仍走 plot 的 挂单/预警）
+        if self.mdiArea() is None:
+            menu = QMenu(self)
+            act = menu.addAction("复原（停靠回主窗口标签页）")
+            if menu.exec(ev.globalPos()) == act:
+                mw = getattr(self, "_mainwin", None)
+                if mw is not None:
+                    mw._redock_subwindow(self)
+            return
+        super().contextMenuEvent(ev)
+
     def __init__(self, manager, symbol, notify=None, get_volume=None, add_alert=None, get_alerts=None):
         super().__init__()
         self.manager = manager
@@ -804,6 +828,8 @@ class ChartWindow(QMdiSubWindow):
         container_lay.setContentsMargins(0, 0, 0, 0)
         container_lay.setSpacing(0)
         strip = QWidget()
+        strip.setContextMenuPolicy(Qt.CustomContextMenu)
+        strip.customContextMenuRequested.connect(self._on_strip_context_menu)
         strip_lay = QHBoxLayout(strip)
         strip_lay.setContentsMargins(4, 2, 4, 2)
         strip_lay.setSpacing(6)
@@ -1428,6 +1454,29 @@ class ReplayChartWindow(QMdiSubWindow):
         if nx != g.x() or ny != g.y():
             self.move(nx, ny)
 
+    def _on_strip_context_menu(self, pos):
+        # 已脱离成独立窗口时：右击顶部工具条 → 复原（停靠回标签页）
+        if self.mdiArea() is not None:
+            return
+        menu = QMenu(self)
+        act = menu.addAction("复原（停靠回主窗口标签页）")
+        chosen = menu.exec(self.sender().mapToGlobal(pos))
+        if chosen == act:
+            mw = getattr(self, "_mainwin", None)
+            if mw is not None:
+                mw._redock_subwindow(self)
+
+    def contextMenuEvent(self, ev):
+        if self.mdiArea() is None:
+            menu = QMenu(self)
+            act = menu.addAction("复原（停靠回主窗口标签页）")
+            if menu.exec(ev.globalPos()) == act:
+                mw = getattr(self, "_mainwin", None)
+                if mw is not None:
+                    mw._redock_subwindow(self)
+            return
+        super().contextMenuEvent(ev)
+
     def __init__(self, engine):
         super().__init__()
         self.engine = engine
@@ -1451,6 +1500,8 @@ class ReplayChartWindow(QMdiSubWindow):
         container_lay.setContentsMargins(0, 0, 0, 0)
         container_lay.setSpacing(0)
         strip = QWidget()
+        strip.setContextMenuPolicy(Qt.CustomContextMenu)
+        strip.customContextMenuRequested.connect(self._on_strip_context_menu)
         strip_lay = QHBoxLayout(strip)
         strip_lay.setContentsMargins(4, 2, 4, 2)
         strip_lay.setSpacing(6)
@@ -1992,6 +2043,7 @@ class MainWindow(QMainWindow):
         self.mdi.setTabsMovable(True)
         self.setCentralWidget(self.mdi)
         self.mdi.subWindowActivated.connect(self._on_sub_activated)
+        self._setup_tabbar_hooks()
         self._build_menu()
         self._build_toolbar()
         self._build_sidebar()
@@ -2095,6 +2147,7 @@ class MainWindow(QMainWindow):
     def _on_tabbed_toggled(self, on):
         if on:
             self.mdi.setViewMode(QMdiArea.ViewMode.TabbedView)
+            self._setup_tabbar_hooks()
         else:
             self.mdi.setViewMode(QMdiArea.ViewMode.SubWindowView)
             self._arrange_subwindows()
@@ -2118,6 +2171,94 @@ class MainWindow(QMainWindow):
             x = min(8 + i * 28, max(0, vw - ww))
             y = min(8 + i * 28, max(0, vh - hh))
             win.setGeometry(x, y, ww, hh)
+
+    # ---------- 标签页脱离 / 复原 ----------
+    def _setup_tabbar_hooks(self):
+        """MDI 标签栏：右击菜单 + 拖出标签成为独立窗口。"""
+        bar = self.mdi.findChild(QTabBar)
+        if bar is None or getattr(self, "_tabbar", None) is bar:
+            return
+        self._tabbar = bar
+        bar.installEventFilter(self)
+        bar.setContextMenuPolicy(Qt.CustomContextMenu)
+        bar.customContextMenuRequested.connect(self._on_tab_context_menu)
+
+    def _subwindow_for_tab(self, index):
+        bar = getattr(self, "_tabbar", None)
+        if bar is None or index < 0 or index >= bar.count():
+            return None
+        title = bar.tabText(index)
+        for w in self.mdi.subWindowList():
+            if w.windowTitle() == title:
+                return w
+        return None
+
+    def _on_tab_context_menu(self, pos):
+        bar = getattr(self, "_tabbar", None)
+        if bar is None:
+            return
+        sw = self._subwindow_for_tab(bar.tabAt(pos))
+        if sw is None:
+            return
+        menu = QMenu(self)
+        act = menu.addAction("脱离标签页（独立窗口，可拖到其它屏幕）")
+        if menu.exec(bar.mapToGlobal(pos)) == act:
+            self._detach_subwindow(sw)
+
+    def eventFilter(self, obj, ev):
+        if obj is getattr(self, "_tabbar", None):
+            et = ev.type()
+            if et == QEvent.Type.MouseButtonPress and ev.button() == Qt.LeftButton:
+                self._tab_drag_idx = obj.tabAt(ev.position().toPoint())
+                self._tab_drag_start = ev.position().toPoint()
+                self._tab_drag_detached = False
+            elif et == QEvent.Type.MouseMove and (ev.buttons() & Qt.LeftButton) and getattr(self, "_tab_drag_idx", -1) >= 0:
+                p = ev.position().toPoint()
+                moved = (p - getattr(self, "_tab_drag_start", p)).manhattanLength() > 20
+                if moved and not obj.rect().contains(p):
+                    idx = self._tab_drag_idx
+                    self._tab_drag_idx = -1
+                    self._tab_drag_detached = True
+                    self._detach_tab(idx)
+                    return True
+            elif et == QEvent.Type.MouseButtonRelease:
+                self._tab_drag_idx = -1
+                if getattr(self, "_tab_drag_detached", False):
+                    self._tab_drag_detached = False
+                    return True
+        return super().eventFilter(obj, ev)
+
+    def _detach_tab(self, index):
+        sw = self._subwindow_for_tab(index)
+        if sw is not None:
+            self._detach_subwindow(sw)
+
+    def _detach_subwindow(self, sw):
+        """把 MDI 子窗口脱离为独立顶层窗口（可拖到其它屏幕）。"""
+        if sw is None or sw.mdiArea() is None:
+            return
+        geom = sw.geometry()
+        self.mdi.removeSubWindow(sw)
+        sw.showNormal()
+        w = max(680, min(geom.width(), 1400) if geom.width() > 0 else 900)
+        h = max(420, geom.height() if geom.height() > 0 else 600)
+        cur = QCursor.pos()
+        sw.resize(w, h)
+        sw.move(max(0, cur.x() - 200), max(0, cur.y() - 60))
+        sw.show()
+        sw.raise_()
+        sw.activateWindow()
+        self.statusBar().showMessage("已脱离为独立窗口 · 右击窗口顶部工具条可「复原」", 5000)
+
+    def _redock_subwindow(self, sw):
+        """把独立窗口复原回 MDI 标签页。"""
+        if sw is None or sw.mdiArea() is not None:
+            return
+        sw.hide()
+        self.mdi.addSubWindow(sw)
+        sw.show()
+        self.mdi.setActiveSubWindow(sw)
+        self.statusBar().showMessage("已复原（停靠回标签页）", 3000)
 
     def _tile_windows(self):
         if self.act_tabbed.isChecked():
@@ -2166,6 +2307,9 @@ class MainWindow(QMainWindow):
             self.last_chart = sw
 
     def _active_chart(self):
+        w = QApplication.activeWindow()
+        if isinstance(w, ChartWindow):
+            return w          # 已脱离成独立窗口的图表
         sw = self.mdi.activeSubWindow()
         if isinstance(sw, ChartWindow):
             return sw
@@ -2319,13 +2463,16 @@ class MainWindow(QMainWindow):
             return
         if symbol in self.charts:
             sw = self.charts[symbol]
-            self.mdi.setActiveSubWindow(sw)   # 标签页模式下切到该标签
+            if sw.mdiArea() is not None:
+                self.mdi.setActiveSubWindow(sw)   # 标签页模式下切到该标签
             sw.raise_()
+            sw.activateWindow()
             return
         cw = ChartWindow(self.manager, symbol,
                          notify=self._notify,
                          add_alert=self.add_alert,
                          get_alerts=lambda: self.alerts)
+        cw._mainwin = self
         cw.destroyed.connect(lambda *args, sym=symbol: self.charts.pop(sym, None))
         self.mdi.addSubWindow(cw)
         cw.show()
@@ -2792,6 +2939,7 @@ class MainWindow(QMainWindow):
         self.replay_engine = ReplayEngine(symbol, tm, bid, ask, make_account)
         self.simulation_mode = True
         self.replay_chart = ReplayChartWindow(self.replay_engine)
+        self.replay_chart._mainwin = self
         self.mdi.addSubWindow(self.replay_chart)
         self.replay_chart.on_close = self._on_replay_chart_destroyed
         self.replay_chart.show()
