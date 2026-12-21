@@ -857,10 +857,12 @@ class ChartWindow(QMdiSubWindow):
         self.double_btn = QPushButton("×2")
         self.double_btn.setFixedWidth(38)
         self.double_btn.clicked.connect(self._double_volume)
+        self.double_btn.setToolTip("手数 ×2（快捷键 Q）")
         strip_lay.addWidget(self.double_btn)
         self.half_btn = QPushButton("/2")
         self.half_btn.setFixedWidth(38)
         self.half_btn.clicked.connect(self._half_volume)
+        self.half_btn.setToolTip("手数 /2（快捷键 E）")
         strip_lay.addWidget(self.half_btn)
         self.long_only = QCheckBox("只做多")
         self.long_only.toggled.connect(self._on_long_only_toggled)
@@ -1533,10 +1535,12 @@ class ReplayChartWindow(QMdiSubWindow):
         self.double_btn = QPushButton("×2")
         self.double_btn.setFixedWidth(38)
         self.double_btn.clicked.connect(self._double_volume)
+        self.double_btn.setToolTip("手数 ×2（快捷键 Q）")
         strip_lay.addWidget(self.double_btn)
         self.half_btn = QPushButton("/2")
         self.half_btn.setFixedWidth(38)
         self.half_btn.clicked.connect(self._half_volume)
+        self.half_btn.setToolTip("手数 /2（快捷键 E）")
         strip_lay.addWidget(self.half_btn)
         self.long_only = QCheckBox("只做多")
         self.long_only.toggled.connect(self._on_long_only_toggled)
@@ -2297,9 +2301,18 @@ class MainWindow(QMainWindow):
         self._sc_short = QShortcut(QKeySequence("S"), self)
         self._sc_short.setContext(Qt.ApplicationShortcut)
         self._sc_short.activated.connect(self._on_short)
-        self._sc_close = QShortcut(QKeySequence(Qt.Key_Space), self)
-        self._sc_close.setContext(Qt.ApplicationShortcut)
-        self._sc_close.activated.connect(self._on_close)
+        self._sc_close_long = QShortcut(QKeySequence("A"), self)
+        self._sc_close_long.setContext(Qt.ApplicationShortcut)
+        self._sc_close_long.activated.connect(self._on_close_long)
+        self._sc_close_short = QShortcut(QKeySequence("D"), self)
+        self._sc_close_short.setContext(Qt.ApplicationShortcut)
+        self._sc_close_short.activated.connect(self._on_close_short)
+        self._sc_vol_double = QShortcut(QKeySequence("Q"), self)
+        self._sc_vol_double.setContext(Qt.ApplicationShortcut)
+        self._sc_vol_double.activated.connect(self._on_volume_double)
+        self._sc_vol_half = QShortcut(QKeySequence("E"), self)
+        self._sc_vol_half.setContext(Qt.ApplicationShortcut)
+        self._sc_vol_half.activated.connect(self._on_volume_half)
         self._sc_step_back = QShortcut(QKeySequence(Qt.Key_Left), self)
         self._sc_step_back.setContext(Qt.ApplicationShortcut)
         self._sc_step_back.activated.connect(lambda: self._on_replay_step(-1))
@@ -2363,6 +2376,66 @@ class MainWindow(QMainWindow):
         cw = self._active_chart()
         if cw:
             cw.close_position()
+
+    def _on_close_long(self):
+        if self._text_input_focused():
+            return
+        if self.simulation_mode:
+            self._replay_order("close_long")
+            return
+        self._close_all_side(True)
+
+    def _on_close_short(self):
+        if self._text_input_focused():
+            return
+        if self.simulation_mode:
+            self._replay_order("close_short")
+            return
+        self._close_all_side(False)
+
+    def _close_all_side(self, is_long):
+        """全部多平 / 全部空平：平掉账户内该方向的所有持仓。"""
+        pos = [p for p in self.manager.all_positions() if (p.type == 0) == is_long]
+        if not pos:
+            self.statusBar().showMessage("无该方向持仓", 3000)
+            return
+        ok = 0
+        for p in pos:
+            try:
+                r = self.trader.close(p.ticket)
+                if r.ok:
+                    ok += 1
+            except Exception:
+                pass
+        self.statusBar().showMessage(f"全部{'多' if is_long else '空'}平 {ok}/{len(pos)}", 5000)
+        for cw in self.charts.values():
+            try:
+                cw.refresh_positions()
+            except Exception:
+                pass
+        self._refresh_panels()
+
+    def _on_volume_double(self):
+        if self._text_input_focused():
+            return
+        if self.simulation_mode:
+            if self.replay_chart is not None:
+                self.replay_chart._double_volume()
+            return
+        cw = self._active_chart()
+        if cw is not None:
+            cw._double_volume()
+
+    def _on_volume_half(self):
+        if self._text_input_focused():
+            return
+        if self.simulation_mode:
+            if self.replay_chart is not None:
+                self.replay_chart._half_volume()
+            return
+        cw = self._active_chart()
+        if cw is not None:
+            cw._half_volume()
 
     # ---------- 左侧品种 ----------
     def _build_sidebar(self):
@@ -3189,6 +3262,10 @@ class MainWindow(QMainWindow):
             eng.add_action({"type": "sell", "volume": vol})
         elif direction == "close":
             eng.add_action({"type": "close", "volume": vol})
+        elif direction == "close_long":
+            eng.add_action({"type": "close_long"})
+        elif direction == "close_short":
+            eng.add_action({"type": "close_short"})
         if self.replay_chart is not None:
             self.replay_chart.refresh()
         self._refresh_panels()

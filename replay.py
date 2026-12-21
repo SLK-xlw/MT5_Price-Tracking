@@ -85,6 +85,14 @@ class PaperAccount:
         for p in list(self.positions):
             self.close(p.ticket, mid, time_ms)
 
+    def close_side(self, is_long, mid, time_ms=0):
+        """平掉指定方向的所有持仓（is_long=True 平多，False 平空）。"""
+        total = 0.0
+        for p in list(self.positions):
+            if p.is_long == is_long:
+                total += self.close(p.ticket, mid, time_ms)
+        return total
+
     # ---------- 挂单 ----------
     def _pending(self, symbol, is_buy, volume, price, sl, tp):
         t = self._ticket
@@ -206,6 +214,10 @@ class ReplayEngine:
             acc.sell(self.symbol, vol, time_ms, sl, tp)
         elif t == "close":
             acc.close_all(mid, time_ms)
+        elif t == "close_long":
+            acc.close_side(True, mid, time_ms)
+        elif t == "close_short":
+            acc.close_side(False, mid, time_ms)
         elif t == "close_ticket":
             acc.close(action["ticket"], mid, time_ms)
         elif t == "buy_limit":
