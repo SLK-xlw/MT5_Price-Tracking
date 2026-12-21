@@ -166,6 +166,17 @@ python run_trader.py positions
 
 ## 六、看图 / 回放软件（chart_app.py）
 
+### 快速开始（clone → 运行）
+
+```bash
+git clone https://github.com/SLK-xlw/MT5_Price-Tracking.git
+cd MT5_Price-Tracking
+python -m pip install -r requirements.txt
+python chart_app.py
+```
+
+需要：Windows 10/11、Python 3.10+（64 位，开发者用的是 3.14），以及本机已安装并登录的 MT5 终端（`MetaTrader5` 的 Python 包只有 Windows 版）。仓库为 private 时，需要先在 GitHub 的 Settings → Collaborators 里把对方加为协作者（或把仓库改成 public）。
+
 依赖安装（Windows，需本机已登录 MT5 终端）：
 
 ```bash
@@ -190,7 +201,7 @@ python chart_app.py
 - 回放：`←` / `→` 单步后退/前进（步长可在「步进」下拉框选 1/10/100/1000 tick），`P` 播放/暂停，也有「◀ 后退 / 前进 ▶」按钮；
 - 窗口：子窗口默认是浏览器式标签页（可拖动排序，点标签 ✕ 关闭）；「窗口」菜单可切换「标签页模式 / 平铺 / 级联」；取消「标签页模式」进入自由窗口时，窗口会错开排成较小尺寸（上下左右都能拖），拖动被限制在 MDI 区域内，最大化也只填满该区域；dock 分隔条加宽高亮，方便拖边界；
 - 标签页可**拖出**（拖出标签栏）变成独立窗口，或右击标签 →「脱离标签页」；独立窗口可拖到其它屏幕，右击窗口顶部工具条 →「复原（停靠回主窗口标签页）」；
-- `tick_data/`、`chart_rects.json`、`chart_layout.json` 属于本机数据 / 运行状态，未纳入 git，运行后自动生成。
+- `tick_data/`、`chart_rects.json`、`chart_layout.json` 属于本机数据 / 运行状态，未纳入 git，运行后自动生成（克隆后首次打开品种/回放时，会自动从本机 MT5 拉取当天 tick 数据）；
 
 ### 常见问题
 
