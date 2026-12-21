@@ -887,11 +887,13 @@ class ChartWindow(QMdiSubWindow):
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_range_changed)
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_density_range_changed)
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_arrow_range_changed)
+        self.plot.getPlotItem().vb.sigResized.connect(lambda *args: self._update_axis_tags())
 
         self.trader = Trader(symbol=symbol)
         si = self.manager.symbol_info(symbol)
         self.contract_size = si.trade_contract_size if si else 1.0
         self.entry_lines = []
+        self._axis_tags = []   # 右侧价格轴上的保本价彩色标签
         self.arrow_items = []
         self.deal_items = []
         self.separator_lines = []
@@ -1097,6 +1099,34 @@ class ChartWindow(QMdiSubWindow):
                 ar.update_geom()
             except Exception:
                 pass
+        self._update_axis_tags()
+
+    def _add_axis_tag(self, text, color, value):
+        """在右侧价格轴上挂彩色保本价标签（贴住价格轴，随缩放/拖动跟价）。"""
+        vp = self.plot.viewport()
+        tag = QLabel(text, vp)
+        tag.setStyleSheet(
+            "QLabel { background-color: %s; color: #0b0b0b; font-weight: bold; "
+            "padding: 0px 4px; border-radius: 3px; }" % color)
+        tag.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        tag.show()
+        tag.raise_()
+        self._axis_tags.append((tag, float(value)))
+        self._update_axis_tags()
+
+    def _update_axis_tags(self):
+        for tag, val in getattr(self, "_axis_tags", ()):
+            try:
+                vb = self.plot.getPlotItem().vb
+                sp = vb.mapViewToScene(QPointF(0.0, float(val)))
+                pt = self.plot.mapFromScene(sp)
+                w = tag.sizeHint().width()
+                h = tag.sizeHint().height()
+                x = self.plot.width() - w - 2
+                y = int(pt.y() - h / 2)
+                tag.setGeometry(int(x), y, w, h)
+            except Exception:
+                pass
 
     def _flush_density(self):
         self._density_pending = False
@@ -1212,6 +1242,13 @@ class ChartWindow(QMdiSubWindow):
         for line in self.entry_lines:
             self.plot.removeItem(line)
         self.entry_lines.clear()
+        for tag, _val in getattr(self, "_axis_tags", ()):
+            try:
+                tag.setParent(None)
+                tag.deleteLater()
+            except Exception:
+                pass
+        self._axis_tags = []
         self.arrow_items.clear()
         show_long = self.long_only.isChecked()
         show_short = self.short_only.isChecked()
@@ -1295,11 +1332,9 @@ class ChartWindow(QMdiSubWindow):
                 bcol = "#00e676" if dlong else "#ff5252"
                 bline = pg.InfiniteLine(angle=0, pos=be,
                                         pen=pg.mkPen(bcol, width=2, style=Qt.DashLine, dash=[10, 5]))
-                bline.label = pg.InfLineLabel(bline, text=f"{'多' if dlong else '空'}保本 {be:.2f}",
-                                              position=0.80, color=bcol, fill="#1a1a1a",
-                                              anchors=[(1, 0.5), (1, 0.5)])
                 self.plot.addItem(bline)
                 self.entry_lines.append(bline)
+                self._add_axis_tag(f"{'多' if dlong else '空'}保本 {be:.2f}", bcol, be)
             for o in self.trader.orders():
                 is_buy = o.type % 2 == 0
                 if show_long and not show_short and not is_buy:
@@ -1619,6 +1654,7 @@ class ReplayChartWindow(QMdiSubWindow):
         self.plot.setContextMenuPolicy(Qt.CustomContextMenu)
         self.plot.customContextMenuRequested.connect(self._show_context_menu)
         self.pos_lines = []
+        self._axis_tags = []   # 右侧价格轴上的保本价彩色标签
         self.arrow_items = []
         self._marker_signature = None
         self._density_bars = None
@@ -1631,6 +1667,7 @@ class ReplayChartWindow(QMdiSubWindow):
         self._act_pt_bucket = None
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_density_range_changed)
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_arrow_range_changed)
+        self.plot.getPlotItem().vb.sigResized.connect(lambda *args: self._update_axis_tags())
         self.refresh()
 
     def _on_mouse_moved(self, evt):
@@ -1676,6 +1713,34 @@ class ReplayChartWindow(QMdiSubWindow):
         for ar in getattr(self, "arrow_items", ()):
             try:
                 ar.update_geom()
+            except Exception:
+                pass
+        self._update_axis_tags()
+
+    def _add_axis_tag(self, text, color, value):
+        """在右侧价格轴上挂彩色保本价标签（贴住价格轴，随缩放/拖动跟价）。"""
+        vp = self.plot.viewport()
+        tag = QLabel(text, vp)
+        tag.setStyleSheet(
+            "QLabel { background-color: %s; color: #0b0b0b; font-weight: bold; "
+            "padding: 0px 4px; border-radius: 3px; }" % color)
+        tag.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        tag.show()
+        tag.raise_()
+        self._axis_tags.append((tag, float(value)))
+        self._update_axis_tags()
+
+    def _update_axis_tags(self):
+        for tag, val in getattr(self, "_axis_tags", ()):
+            try:
+                vb = self.plot.getPlotItem().vb
+                sp = vb.mapViewToScene(QPointF(0.0, float(val)))
+                pt = self.plot.mapFromScene(sp)
+                w = tag.sizeHint().width()
+                h = tag.sizeHint().height()
+                x = self.plot.width() - w - 2
+                y = int(pt.y() - h / 2)
+                tag.setGeometry(int(x), y, w, h)
             except Exception:
                 pass
 
@@ -1948,6 +2013,13 @@ class ReplayChartWindow(QMdiSubWindow):
         for l in self.pos_lines:
             self.plot.removeItem(l)
         self.pos_lines.clear()
+        for tag, _val in getattr(self, "_axis_tags", ()):
+            try:
+                tag.setParent(None)
+                tag.deleteLater()
+            except Exception:
+                pass
+        self._axis_tags = []
         self.arrow_items.clear()
         show_long = self.long_only.isChecked()
         show_short = self.short_only.isChecked()
@@ -2032,12 +2104,10 @@ class ReplayChartWindow(QMdiSubWindow):
             bcol = "#00e676" if dlong else "#ff5252"
             bline = pg.InfiniteLine(angle=0, pos=be,
                                     pen=pg.mkPen(bcol, width=2, style=Qt.DashLine, dash=[10, 5]))
-            bline.label = pg.InfLineLabel(bline, text=f"{'多' if dlong else '空'}保本 {be:.2f}",
-                                          position=0.80, color=bcol, fill="#1a1a1a",
-                                          anchors=[(1, 0.5), (1, 0.5)])
             bline.setZValue(2)
             self.plot.addItem(bline, ignoreBounds=True)
             self.pos_lines.append(bline)
+            self._add_axis_tag(f"{'多' if dlong else '空'}保本 {be:.2f}", bcol, be)
         for o in acc.orders:
             if show_long and not show_short and not o.is_buy:
                 continue   # 只做多：跳过多空
