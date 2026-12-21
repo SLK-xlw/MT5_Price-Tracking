@@ -2637,7 +2637,7 @@ class MainWindow(QMainWindow):
                 except (ValueError, AttributeError):
                     pass
             self.pos_table.setItem(r, c, item)
-        btn = QPushButton("✕")
+        btn = QPushButton("×")
         btn.setFixedSize(26, 22)
         btn.setStyleSheet("QPushButton { color: #ffffff; background-color: #d64541; "
                           "border: none; border-radius: 4px; font-size: 14px; font-weight: bold; }")
@@ -2735,7 +2735,7 @@ class MainWindow(QMainWindow):
                 if c == 0:
                     item.setForeground(QColor("#00c853" if a["above"] else "#ff5252"))
                 self.alert_table.setItem(r, c, item)
-            btn = QPushButton("✕")
+            btn = QPushButton("×")
             btn.setFixedSize(26, 22)
             btn.setStyleSheet("QPushButton { color: #ffffff; background-color: #d64541; "
                               "border: none; border-radius: 4px; font-size: 14px; font-weight: bold; }")
