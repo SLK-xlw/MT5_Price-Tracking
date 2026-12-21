@@ -177,6 +177,19 @@ python chart_app.py
 
 需要：Windows 10/11、Python 3.10+（64 位，开发者用的是 3.14），以及本机已安装并登录的 MT5 终端（`MetaTrader5` 的 Python 包只有 Windows 版）。仓库为 private 时，需要先在 GitHub 的 Settings → Collaborators 里把对方加为协作者（或把仓库改成 public）。
 
+#### 在另一台电脑部署（朋友电脑）
+
+1. 装 Python（python.org 下载 64 位安装包，勾选 *Add python.exe to PATH*）；
+2. 装 Git for Windows（git-scm.com；clone 代码和软件内「检查更新」都要用）；
+3. 装 MT5 终端并登录账户；
+4. 执行上面 4 条命令；
+5. 环境自检：`py check_env.py`（或 `python check_env.py`）——打印 Python 版本 / 路径、各依赖是否装好、git 版本；
+6. `py chart_app.py` 启动。
+
+**开发机实际环境**：Python 3.14.2 64 位（`F:\Python\python.exe`，`py` 默认指向它）、PySide6 6.12.1、pyqtgraph 0.14.0、numpy 2.4.1、pandas 2.3.3、MetaTrader5 5.0.5488。`requirements.txt` 写的是最低版本：PySide6>=6.6、pyqtgraph>=0.13、numpy>=1.26、pandas>=2.0、MetaTrader5>=5.0.45。
+
+**注意**：同一台电脑若装了多个 Python，`python` 和 `py` 可能不是同一个（本机 `python` 是 3.11 没装依赖，`py` 是 3.14 装了依赖）。哪个装了依赖就用哪个；`py -0p` 列出所有版本，`py check_env.py` 第一行会打印当前用的是哪个。
+
 依赖安装（Windows，需本机已登录 MT5 终端）：
 
 ```bash
