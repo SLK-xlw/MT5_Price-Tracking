@@ -1217,6 +1217,7 @@ class ChartWindow(QMdiSubWindow):
         show_short = self.short_only.isChecked()
         try:
             pos_i = 0
+            dir_entries = {True: [], False: []}   # 同方向持仓的 (开仓价, 手数)，用于算保本价
             for p in self.trader.positions():
                 is_long = p.type == 0
                 if show_long and not show_short and not is_long:
@@ -1225,6 +1226,7 @@ class ChartWindow(QMdiSubWindow):
                     continue   # 只做空：跳过多单
                 color = "#00ff00" if is_long else "#ff0000"
                 entry = float(p.price_open)
+                dir_entries[is_long].append((entry, float(p.volume)))
                 # SL 线（已设置才画）—— 红色虚线，标签可拖调整/点击取消
                 if p.sl > 0:
                     sl = pg.InfiniteLine(angle=0, pos=p.sl, pen=pg.mkPen("#ff5252", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
@@ -1282,6 +1284,22 @@ class ChartWindow(QMdiSubWindow):
                                on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "tp", price),
                                position=0.99, color="#00e676", fill="#1a1a1a",
                                anchors=[(1, 0.5), (1, 0.5)])
+            # 同方向 ≥2 单：画“盈亏刚好为 0”的保本价水平线（多=绿，空=红）
+            for dlong, ents in dir_entries.items():
+                if len(ents) < 2:
+                    continue
+                tot = sum(v for _, v in ents)
+                if tot <= 0:
+                    continue
+                be = sum(pr * v for pr, v in ents) / tot
+                bcol = "#00e676" if dlong else "#ff5252"
+                bline = pg.InfiniteLine(angle=0, pos=be,
+                                        pen=pg.mkPen(bcol, width=2, style=Qt.DashLine, dash=[10, 5]))
+                bline.label = pg.InfLineLabel(bline, text=f"{'多' if dlong else '空'}保本 {be:.2f}",
+                                              position=0.80, color=bcol, fill="#1a1a1a",
+                                              anchors=[(1, 0.5), (1, 0.5)])
+                self.plot.addItem(bline)
+                self.entry_lines.append(bline)
             for o in self.trader.orders():
                 is_buy = o.type % 2 == 0
                 if show_long and not show_short and not is_buy:
@@ -1936,12 +1954,14 @@ class ReplayChartWindow(QMdiSubWindow):
         mid = self.engine.current_mid()
         cs = acc.contract_size
         pos_i = 0
+        dir_entries = {True: [], False: []}   # 同方向持仓的 (开仓价, 手数)，用于算保本价
         for p in acc.positions:
             if show_long and not show_short and not p.is_long:
                 continue   # 只做多：跳过多空
             if show_short and not show_long and p.is_long:
                 continue   # 只做空：跳过多单
             color = "#00ff00" if p.is_long else "#ff0000"
+            dir_entries[p.is_long].append((float(p.price_open), float(p.volume)))
             # SL 线（已设置才画）+ 可拖标签
             if p.sl > 0:
                 sl = pg.InfiniteLine(angle=0, pos=p.sl, pen=pg.mkPen("#ff5252", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
@@ -2001,6 +2021,23 @@ class ReplayChartWindow(QMdiSubWindow):
                            on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "tp", price),
                            position=0.99, color="#00e676", fill="#1a1a1a",
                            anchors=[(1, 0.5), (1, 0.5)])
+        # 同方向 ≥2 单：画“盈亏刚好为 0”的保本价水平线（多=绿，空=红）
+        for dlong, ents in dir_entries.items():
+            if len(ents) < 2:
+                continue
+            tot = sum(v for _, v in ents)
+            if tot <= 0:
+                continue
+            be = sum(pr * v for pr, v in ents) / tot
+            bcol = "#00e676" if dlong else "#ff5252"
+            bline = pg.InfiniteLine(angle=0, pos=be,
+                                    pen=pg.mkPen(bcol, width=2, style=Qt.DashLine, dash=[10, 5]))
+            bline.label = pg.InfLineLabel(bline, text=f"{'多' if dlong else '空'}保本 {be:.2f}",
+                                          position=0.80, color=bcol, fill="#1a1a1a",
+                                          anchors=[(1, 0.5), (1, 0.5)])
+            bline.setZValue(2)
+            self.plot.addItem(bline, ignoreBounds=True)
+            self.pos_lines.append(bline)
         for o in acc.orders:
             if show_long and not show_short and not o.is_buy:
                 continue   # 只做多：跳过多空
