@@ -11,6 +11,8 @@ import sys
 import os
 import json
 import time
+import subprocess
+import threading
 from datetime import datetime, timezone, timedelta
 
 import numpy as np
@@ -22,7 +24,7 @@ from PySide6.QtWidgets import (
     QListWidget, QPushButton, QMdiArea, QMdiSubWindow, QDockWidget, QToolBar,
     QSizePolicy, QMenu, QMenuBar, QTableWidget, QTableWidgetItem, QHeaderView,
     QDoubleSpinBox, QTabWidget, QSpinBox, QComboBox, QSlider, QStyleOptionSlider, QStyle, QCheckBox, QDateEdit,
-    QGraphicsRectItem, QGraphicsItem, QTabBar,
+    QGraphicsRectItem, QGraphicsItem, QTabBar, QMessageBox,
 )
 import pyqtgraph as pg
 
@@ -39,6 +41,51 @@ DEFAULT_VIEW_SECONDS = 3600           # 默认视图：最近 1 小时
 INITIAL_DAYS = 1                      # 打开时先加载最近 1 天
 EQUITY_WINDOW = 3600                  # 资金曲线副图跟随窗口：最近 1 小时
 LAYOUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chart_layout.json")
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+# ---------- 检查 / 拉取 git 更新（后台线程里跑，不卡界面） ----------
+def _git_run(args, timeout=30):
+    """在程序目录执行 git 命令 → (returncode, stdout, stderr)。"""
+    try:
+        r = subprocess.run(
+            ["git", "-C", REPO_DIR] + args,
+            capture_output=True, text=True, timeout=timeout,
+            encoding="utf-8", errors="replace",
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as e:
+        return -1, "", str(e)
+
+
+def _update_check_worker():
+    """检查远端有没有新提交 → (state, msg)；state: available / none / error"""
+    rc, out, err = _git_run(["rev-parse", "--is-inside-work-tree"])
+    if rc != 0 or out != "true":
+        return "error", "未安装 git 或该目录不是 git 仓库"
+    rc, out, err = _git_run(["fetch", "--quiet"], timeout=30)
+    if rc != 0:
+        return "error", err or "git fetch 失败（网络不通？）"
+    rc, out, err = _git_run(["rev-list", "--count", "HEAD..origin/main"])
+    if rc != 0:
+        return "error", err or "没有 origin/main 分支"
+    try:
+        n = int(out or "0")
+    except ValueError:
+        n = 0
+    if n > 0:
+        return "available", f"有新的更新（远端多 {n} 个提交）"
+    return "none", "已是最新版本"
+
+
+def _update_pull_worker():
+    """拉取最新代码 → (state, msg)"""
+    rc, out, err = _git_run(["pull", "--ff-only"], timeout=60)
+    if rc == 0:
+        return "pulled", out or "已更新"
+    return "error", (err or out or "git pull 失败")[-300:]
+
 
 pg.setConfigOptions(antialias=True, background="k", foreground="w")
 
@@ -2149,6 +2196,7 @@ class ReplayChartWindow(QMdiSubWindow):
 
 class MainWindow(QMainWindow):
     TYPE_TEXT = {0: "多", 1: "空", 2: "买限价", 3: "卖限价", 4: "买止损", 5: "卖止损"}
+    update_result = Signal(str, str)   # 后台更新线程 → 主线程（state, msg）
 
     def __init__(self):
         super().__init__()
@@ -2199,6 +2247,15 @@ class MainWindow(QMainWindow):
         self.replay_timer = QTimer(self)
         self.replay_timer.timeout.connect(self._replay_tick)
 
+        # 检查更新：启动后自动查一次，之后每 10 分钟一次
+        self._update_busy = False
+        self._update_state = "idle"
+        self.update_result.connect(self._on_update_result)
+        self.update_timer = QTimer(self)
+        self.update_timer.timeout.connect(self._check_updates)
+        self.update_timer.start(10 * 60 * 1000)
+        QTimer.singleShot(1500, self._check_updates)
+
     # ---------- 题头 ----------
     def _build_toolbar(self):
         tb = QToolBar("状态", self)
@@ -2210,6 +2267,10 @@ class MainWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
+        self.update_btn = QPushButton("检查更新")
+        self.update_btn.setToolTip("检查 GitHub 上有没有新版本；有更新时点击自动拉取")
+        self.update_btn.clicked.connect(self._on_update_clicked)
+        tb.addWidget(self.update_btn)
         self.connect_btn = QPushButton("连接")
         self.connect_btn.clicked.connect(self._toggle_connect)
         tb.addWidget(self.connect_btn)
@@ -2241,6 +2302,97 @@ class MainWindow(QMainWindow):
                 self.status_label.setText(f"账户 {acc.login}  连接 ✓  ⚠ 算法交易未开启（下单会失败：请在 MT5 终端点开「算法交易」按钮）")
         else:
             self.status_label.setText("未连接 MT5（请确认终端已登录）")
+
+    # ---------- 检查更新 / 自动更新 ----------
+    def _set_update_btn(self, text, kind="idle"):
+        self.update_btn.setText(text)
+        if kind == "available":
+            self.update_btn.setStyleSheet(
+                "QPushButton { background-color: #2e7d32; color: #ffffff; padding: 5px 14px; }"
+                "QPushButton:hover { background-color: #388e3c; }")
+        elif kind == "pulled":
+            self.update_btn.setStyleSheet(
+                "QPushButton { background-color: #1565c0; color: #ffffff; padding: 5px 14px; }")
+        else:
+            self.update_btn.setStyleSheet("")
+
+    def _check_updates(self):
+        if getattr(self, "_update_busy", False):
+            return
+        self._start_update_task("check")
+
+    def _start_update_task(self, action):
+        self._update_busy = True
+        self.update_btn.setEnabled(False)
+        self._set_update_btn("检查中…" if action == "check" else "更新中…")
+        threading.Thread(target=self._update_thread_fn, args=(action,), daemon=True).start()
+
+    def _update_thread_fn(self, action):
+        try:
+            if action == "check":
+                state, msg = _update_check_worker()
+            else:
+                state, msg = _update_pull_worker()
+        except Exception as e:
+            state, msg = "error", str(e)
+        try:
+            self.update_result.emit(state, msg)
+        except RuntimeError:
+            pass
+
+    def _on_update_result(self, state, msg):
+        self._update_busy = False
+        self.update_btn.setEnabled(True)
+        if state == "available":
+            self._update_state = "available"
+            self._set_update_btn("有新的更新", "available")
+            self.update_btn.setToolTip(msg + " · 点击自动更新")
+            self.statusBar().showMessage("发现新版本：" + msg, 6000)
+        elif state == "none":
+            self._update_state = "none"
+            self._set_update_btn("无更新")
+            self.update_btn.setToolTip(msg)
+        elif state == "pulled":
+            self._update_state = "pulled"
+            self._set_update_btn("已更新", "pulled")
+            self.update_btn.setToolTip("更新完成，点击可重新检查")
+            self.statusBar().showMessage("已更新到最新版本", 6000)
+            self._offer_restart()
+        else:
+            self._update_state = "idle"
+            self._set_update_btn("检查更新")
+            self.update_btn.setToolTip(str(msg)[:300])
+            self.statusBar().showMessage("检查更新失败：" + str(msg)[:120], 6000)
+
+    def _on_update_clicked(self):
+        if getattr(self, "_update_busy", False):
+            return
+        if getattr(self, "_update_state", "idle") == "available":
+            self._start_update_task("pull")
+        else:
+            self._start_update_task("check")
+
+    def _offer_restart(self):
+        ret = QMessageBox.question(
+            self, "更新完成",
+            "代码已更新到最新版本。\n是否立即重启软件使更新生效？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if ret == QMessageBox.Yes:
+            self._restart_app()
+
+    def _restart_app(self):
+        try:
+            from PySide6.QtCore import QProcess
+            res = QProcess.startDetached(sys.executable, sys.argv)
+            ok = res[0] if isinstance(res, tuple) else bool(res)
+        except Exception:
+            ok = False
+        if ok:
+            self.close()
+            QApplication.instance().quit()
+        else:
+            QMessageBox.information(self, "更新完成",
+                                    "更新完成，请手动关闭后重新运行 chart_app.py 生效。")
 
     def _refresh_panels(self):
         self.refresh_positions_panel()
