@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QMenu, QMenuBar, QTableWidget, QTableWidgetItem, QHeaderView,
     QDoubleSpinBox, QTabWidget, QSpinBox, QComboBox, QSlider, QStyleOptionSlider, QStyle, QCheckBox, QDateEdit,
     QGraphicsRectItem, QGraphicsItem, QTabBar, QMessageBox,
-    QDialog, QFormLayout, QDialogButtonBox,
+    QDialog, QFormLayout, QDialogButtonBox, QKeySequenceEdit,
 )
 import pyqtgraph as pg
 
@@ -112,6 +112,20 @@ QTabBar::tab:selected { background-color: #2b2b2b; color: #ffffff; border-top: 2
 QTabBar::tab:hover { background-color: #333333; }
 QTabWidget::pane { border: 1px solid #333333; }
 """
+
+
+# ---------- 可自定义的快捷键：(key, 显示名, 默认键)；可在「个性化 → 快捷键设定…」里改 ----------
+SHORTCUT_DEFS = [
+    ("long", "做多", "W"),
+    ("short", "做空", "S"),
+    ("close_long", "全部多平（当前品种）", "A"),
+    ("close_short", "全部空平（当前品种）", "D"),
+    ("vol_double", "手数 ×2", "Q"),
+    ("vol_half", "手数 ÷2", "E"),
+    ("play_pause", "回放 播放/暂停", "P"),
+    ("step_back", "回放 后退一步", "Left"),
+    ("step_fwd", "回放 前进一步", "Right"),
+]
 
 
 class DragZoomDateAxis(pg.DateAxisItem):
@@ -2334,6 +2348,7 @@ class MainWindow(QMainWindow):
         self.alerts = []
         self.sltp_defaults = {}          # 每个品种单独的默认止损/止盈（点）：{symbol: {"sl": n, "tp": n}}
         self.sltp_global = {"sl": 0, "tp": 0}   # 全局默认（未单独设置的品种）
+        self.shortcut_keys = {k: d for k, _label, d in SHORTCUT_DEFS}   # 可自定义快捷键
         self.favorites = []
         self.list_mode = "fav"   # 侧栏列表当前显示：收藏/搜索
         self.replay_engine = None
@@ -2551,6 +2566,7 @@ class MainWindow(QMainWindow):
         m_pers = mb.addMenu("个性化")
         m_pers.addAction("自动缩放(全图)", self._view_all)
         m_pers.addAction("默认止盈止损…", self._edit_default_sltp)
+        m_pers.addAction("快捷键设定…", self._edit_shortcuts)
 
     def _view_all(self):
         cw = self._active_chart()
@@ -2684,34 +2700,117 @@ class MainWindow(QMainWindow):
         self.mdi.cascadeSubWindows()
 
     # ---------- 快捷键 ----------
+    def _shortcut_handlers(self):
+        return {
+            "long": self._on_long,
+            "short": self._on_short,
+            "close_long": self._on_close_long,
+            "close_short": self._on_close_short,
+            "vol_double": self._on_volume_double,
+            "vol_half": self._on_volume_half,
+            "play_pause": self._on_play_pause,
+            "step_back": lambda: self._on_replay_step(-1),
+            "step_fwd": lambda: self._on_replay_step(1),
+        }
+
     def _build_shortcuts(self):
-        self._sc_long = QShortcut(QKeySequence("W"), self)
-        self._sc_long.setContext(Qt.ApplicationShortcut)
-        self._sc_long.activated.connect(self._on_long)
-        self._sc_short = QShortcut(QKeySequence("S"), self)
-        self._sc_short.setContext(Qt.ApplicationShortcut)
-        self._sc_short.activated.connect(self._on_short)
-        self._sc_close_long = QShortcut(QKeySequence("A"), self)
-        self._sc_close_long.setContext(Qt.ApplicationShortcut)
-        self._sc_close_long.activated.connect(self._on_close_long)
-        self._sc_close_short = QShortcut(QKeySequence("D"), self)
-        self._sc_close_short.setContext(Qt.ApplicationShortcut)
-        self._sc_close_short.activated.connect(self._on_close_short)
-        self._sc_vol_double = QShortcut(QKeySequence("Q"), self)
-        self._sc_vol_double.setContext(Qt.ApplicationShortcut)
-        self._sc_vol_double.activated.connect(self._on_volume_double)
-        self._sc_vol_half = QShortcut(QKeySequence("E"), self)
-        self._sc_vol_half.setContext(Qt.ApplicationShortcut)
-        self._sc_vol_half.activated.connect(self._on_volume_half)
-        self._sc_step_back = QShortcut(QKeySequence(Qt.Key_Left), self)
-        self._sc_step_back.setContext(Qt.ApplicationShortcut)
-        self._sc_step_back.activated.connect(lambda: self._on_replay_step(-1))
-        self._sc_step_fwd = QShortcut(QKeySequence(Qt.Key_Right), self)
-        self._sc_step_fwd.setContext(Qt.ApplicationShortcut)
-        self._sc_step_fwd.activated.connect(lambda: self._on_replay_step(1))
-        self._sc_play_pause = QShortcut(QKeySequence("P"), self)
-        self._sc_play_pause.setContext(Qt.ApplicationShortcut)
-        self._sc_play_pause.activated.connect(self._on_play_pause)
+        handlers = self._shortcut_handlers()
+        self._shortcuts = {}
+        for key, _label, default in SHORTCUT_DEFS:
+            seq = self.shortcut_keys.get(key, default)
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ApplicationShortcut)
+            sc.activated.connect(handlers[key])
+            self._shortcuts[key] = sc
+        self._refresh_shortcut_hints()
+
+    def _apply_shortcuts(self):
+        """把 self.shortcut_keys 应用到现有 QShortcut 上（改完立即生效）。"""
+        for key, sc in getattr(self, "_shortcuts", {}).items():
+            sc.setKey(QKeySequence(self.shortcut_keys.get(key, "") or ""))
+        self._refresh_shortcut_hints()
+
+    def _refresh_shortcut_hints(self):
+        """让按钮 tooltip / 回放提示里显示的快捷键跟着当前设定走。"""
+        kd = self.shortcut_keys.get("vol_double") or "—"
+        kh = self.shortcut_keys.get("vol_half") or "—"
+        for cw in list(self.charts.values()):
+            try:
+                cw.double_btn.setToolTip(f"手数 ×2（快捷键 {kd}）")
+                cw.half_btn.setToolTip(f"手数 /2（快捷键 {kh}）")
+            except Exception:
+                pass
+        try:
+            rc = self.replay_chart
+            if rc is not None:
+                rc.double_btn.setToolTip(f"手数 ×2（快捷键 {kd}）")
+                rc.half_btn.setToolTip(f"手数 /2（快捷键 {kh}）")
+        except Exception:
+            pass
+        try:
+            rh = getattr(self, "replay_hint", None)
+            if rh is not None:
+                arrow = {"Left": "←", "Right": "→", "Up": "↑", "Down": "↓"}
+                kb = self.shortcut_keys.get("step_back") or "—"
+                kf = self.shortcut_keys.get("step_fwd") or "—"
+                rh.setText(f"{arrow.get(kb, kb)}/{arrow.get(kf, kf)} 单步"
+                           f" · {self.shortcut_keys.get('play_pause') or '—'} 播放/暂停")
+        except Exception:
+            pass
+
+    def _edit_shortcuts(self):
+        """个性化 → 快捷键设定…：逐项绑定按键，立即生效并写入 layout 文件。"""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("快捷键设定")
+        lay = QVBoxLayout(dlg)
+        form = QFormLayout()
+        edits = {}
+        for key, label, default in SHORTCUT_DEFS:
+            ed = QKeySequenceEdit()
+            ed.setKeySequence(QKeySequence(self.shortcut_keys.get(key, default)))
+            edits[key] = ed
+            form.addRow(label, ed)
+        lay.addLayout(form)
+        tip = QLabel("点输入框后按下新按键（可带 Ctrl / Alt / Shift）；留空 = 不用这个快捷键。同一按键不能绑两个动作。")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel | QDialogButtonBox.RestoreDefaults)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+
+        def restore_defaults():
+            for k, _l, d in SHORTCUT_DEFS:
+                edits[k].setKeySequence(QKeySequence(d))
+
+        btns.button(QDialogButtonBox.RestoreDefaults).clicked.connect(restore_defaults)
+        lay.addWidget(btns)
+
+        # 录键时先禁用全局快捷键，避免按 W 直接把分时窗口里的"做多"触发出来
+        for sc in getattr(self, "_shortcuts", {}).values():
+            sc.setEnabled(False)
+        try:
+            while dlg.exec() == QDialog.DialogCode.Accepted:
+                new_map = {k: edits[k].keySequence().toString() for k, _l, _d in SHORTCUT_DEFS}
+                seen = {}
+                conflict = None
+                for k, label, _d in SHORTCUT_DEFS:
+                    s = new_map[k]
+                    if not s:
+                        continue
+                    if s in seen:
+                        conflict = f"「{s}」被设给了两个动作：{seen[s]} 和 {label}"
+                        break
+                    seen[s] = label
+                if conflict:
+                    QMessageBox.warning(dlg, "快捷键冲突", conflict + "\n请改掉其中一个。")
+                    continue
+                self.shortcut_keys = new_map
+                self._apply_shortcuts()
+                self.save_layout()
+                break
+        finally:
+            for sc in getattr(self, "_shortcuts", {}).values():
+                sc.setEnabled(True)
 
     def _on_play_pause(self):
         if self._text_input_focused():
@@ -3037,6 +3136,7 @@ class MainWindow(QMainWindow):
             "favorites": self.favorites,
             "sltp_defaults": self.sltp_defaults,
             "sltp_global": self.sltp_global,
+            "shortcuts": self.shortcut_keys,
             "dock_state": bytes(self.saveState()).hex(),
         }
         try:
@@ -3066,6 +3166,12 @@ class MainWindow(QMainWindow):
             sltp_g = state.get("sltp_global")
             if isinstance(sltp_g, dict):
                 self.sltp_global = {"sl": int(sltp_g.get("sl", 0)), "tp": int(sltp_g.get("tp", 0))}
+            sc = state.get("shortcuts")
+            if isinstance(sc, dict):
+                for k, v in sc.items():
+                    if k in self.shortcut_keys:
+                        self.shortcut_keys[k] = str(v)
+                self._apply_shortcuts()
             for sym in state.get("symbols", []):
                 self._open_symbol(sym)
             for sym, g in state.get("charts", {}).items():
@@ -3077,6 +3183,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._refresh_fav_list()
+        self._refresh_shortcut_hints()
 
     def closeEvent(self, event):
         self.save_layout()
@@ -3392,6 +3499,7 @@ class MainWindow(QMainWindow):
         ctl.addStretch(1)
         lay.addLayout(ctl, 1, 4, 1, 6)
         hint = QLabel("←/→ 单步 · P 播放/暂停")
+        self.replay_hint = hint
         hint.setStyleSheet("color: #888888;")
         lay.addWidget(hint, 1, 10, 1, 2)
 
