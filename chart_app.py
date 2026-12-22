@@ -46,11 +46,32 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 # ---------- 检查 / 拉取 git 更新（后台线程里跑，不卡界面） ----------
+def _find_git():
+    """找 git.exe：先在 PATH 里找，再试常见安装位置（PATH 没刷新时也能用）。"""
+    import shutil
+    exe = shutil.which("git")
+    if exe:
+        return exe
+    cands = [
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Git", "cmd", "git.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Git", "cmd", "git.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Git", "cmd", "git.exe"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Git", "bin", "git.exe"),
+    ]
+    for p in cands:
+        if p and os.path.isfile(p):
+            return p
+    return None
+
+
 def _git_run(args, timeout=30):
     """在程序目录执行 git 命令 → (returncode, stdout, stderr)。"""
+    git = _find_git()
+    if git is None:
+        return -2, "", "GIT_NOT_FOUND"
     try:
         r = subprocess.run(
-            ["git", "-C", REPO_DIR] + args,
+            [git, "-C", REPO_DIR] + args,
             capture_output=True, text=True, timeout=timeout,
             encoding="utf-8", errors="replace",
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
@@ -62,9 +83,13 @@ def _git_run(args, timeout=30):
 
 def _update_check_worker():
     """检查远端有没有新提交 → (state, msg)；state: available / none / error"""
+    if _find_git() is None:
+        return "error", "未找到 git：请安装 Git for Windows（cmd 里运行 winget install -e --id Git.Git），装完重启软件"
+    if not os.path.isdir(os.path.join(REPO_DIR, ".git")):
+        return "error", "该目录不是 git 仓库（可能是 ZIP 下载的）：请用 git clone 重新获取，见 README「快速开始」"
     rc, out, err = _git_run(["rev-parse", "--is-inside-work-tree"])
     if rc != 0 or out != "true":
-        return "error", "未安装 git 或该目录不是 git 仓库"
+        return "error", "该目录不是 git 仓库（可能是 ZIP 下载的）：请用 git clone 重新获取，见 README「快速开始」"
     rc, out, err = _git_run(["fetch", "--quiet"], timeout=30)
     if rc != 0:
         return "error", err or "git fetch 失败（网络不通？）"

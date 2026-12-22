@@ -224,3 +224,5 @@ python chart_app.py
 ### 常见问题
 
 - **下单报 `CLIENT_DISABLES_AT`（10027）**：MT5 终端的「算法交易」开关没打开。请在终端顶部工具栏点「算法交易」按钮（打开后顶栏状态会正常显示 `连接 ✓`，否则显示 `⚠ 算法交易未开启`）。
+- **顶栏「检查更新」提示「未找到 git」**：电脑没装 Git（或不在 PATH 里）。cmd 运行 `winget install -e --id Git.Git` 安装后重启软件；或到 git-scm.com 下载 Git for Windows 安装。
+- **顶栏「检查更新」提示「该目录不是 git 仓库」**：多半是 ZIP 下载的（没有 `.git` 文件夹），或运行的不是 clone 下来的那个文件夹。请用 `git clone https://github.com/SLK-xlw/MT5_Price-Tracking.git` 重新获取，在 clone 出来的目录里运行 `py chart_app.py`（旧的 `tick_data/`、`chart_layout.json` 可以拷过去）。也可以在旧目录里修复：`git init` → `git remote add origin https://github.com/SLK-xlw/MT5_Price-Tracking.git` → `git fetch origin` → `git reset --hard origin/main`。
