@@ -2910,8 +2910,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(search_w, 1)
         # 资金曲线副图（可切换：模拟回测 / 当天真实账户）
         self.equity_mode = QComboBox()
+        self.equity_mode.addItem("当天", "today")   # 默认：真实账户当日盈亏
         self.equity_mode.addItem("模拟", "sim")
-        self.equity_mode.addItem("当天", "today")
         self.equity_mode.currentIndexChanged.connect(self._on_equity_mode_changed)
         lay.addWidget(self.equity_mode)
         eq_axis = pg.DateAxisItem(orientation="bottom", utcOffset=2 * 3600)
