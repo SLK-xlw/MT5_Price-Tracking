@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QMenu, QMenuBar, QTableWidget, QTableWidgetItem, QHeaderView,
     QDoubleSpinBox, QTabWidget, QSpinBox, QComboBox, QSlider, QStyleOptionSlider, QStyle, QCheckBox, QDateEdit,
     QGraphicsRectItem, QGraphicsItem, QTabBar, QMessageBox,
+    QDialog, QFormLayout, QDialogButtonBox,
 )
 import pyqtgraph as pg
 
@@ -834,7 +835,8 @@ class ChartWindow(QMdiSubWindow):
             return
         super().contextMenuEvent(ev)
 
-    def __init__(self, manager, symbol, notify=None, get_volume=None, add_alert=None, get_alerts=None):
+    def __init__(self, manager, symbol, notify=None, get_volume=None, add_alert=None, get_alerts=None,
+                 sltp=None, on_sltp_changed=None):
         super().__init__()
         self.manager = manager
         self.symbol = symbol
@@ -911,6 +913,28 @@ class ChartWindow(QMdiSubWindow):
         self.half_btn.clicked.connect(self._half_volume)
         self.half_btn.setToolTip("手数 /2（快捷键 E）")
         strip_lay.addWidget(self.half_btn)
+        strip_lay.addWidget(QLabel("止损"))
+        self.sl_spin = QSpinBox()
+        self.sl_spin.setRange(0, 1000000)
+        self.sl_spin.setSingleStep(10)
+        self.sl_spin.setSuffix(" 点")
+        self.sl_spin.setFixedWidth(78)
+        self.sl_spin.setToolTip("默认止损（点）；0 = 不设；按品种记忆")
+        strip_lay.addWidget(self.sl_spin)
+        strip_lay.addWidget(QLabel("止盈"))
+        self.tp_spin = QSpinBox()
+        self.tp_spin.setRange(0, 1000000)
+        self.tp_spin.setSingleStep(10)
+        self.tp_spin.setSuffix(" 点")
+        self.tp_spin.setFixedWidth(78)
+        self.tp_spin.setToolTip("默认止盈（点）；0 = 不设；按品种记忆")
+        strip_lay.addWidget(self.tp_spin)
+        if sltp:
+            self.sl_spin.setValue(int(sltp.get("sl", 0)))
+            self.tp_spin.setValue(int(sltp.get("tp", 0)))
+        self._on_sltp_changed = on_sltp_changed
+        self.sl_spin.valueChanged.connect(self._on_sltp_spin_changed)
+        self.tp_spin.valueChanged.connect(self._on_sltp_spin_changed)
         self.long_only = QCheckBox("只做多")
         self.long_only.toggled.connect(self._on_long_only_toggled)
         strip_lay.addWidget(self.long_only)
@@ -1250,6 +1274,14 @@ class ChartWindow(QMdiSubWindow):
         self._act_curve.set_data(x, self.prices, bidx, tier_bucket)
         self.curve.setVisible(False)
 
+    def _on_sltp_spin_changed(self, *args):
+        cb = getattr(self, "_on_sltp_changed", None)
+        if cb is not None:
+            try:
+                cb(self.sl_spin.value(), self.tp_spin.value())
+            except Exception:
+                pass
+
     def _on_long_only_toggled(self, checked):
         if checked and self.short_only.isChecked():
             self.short_only.setChecked(False)   # 只做多 / 只做空 互斥
@@ -1263,13 +1295,39 @@ class ChartWindow(QMdiSubWindow):
     def _on_filter_changed(self):
         self.refresh_positions()
 
+    def _default_sltp_prices(self, is_long, ref_price=None):
+        """按顶部「止损/止盈（点）」换算成绝对价；0 → 不设。
+        ref_price=None 用当前报价（市价单）；挂单则传挂单价。"""
+        try:
+            si = self.manager.symbol_info(self.symbol)
+            point = float(si.point) if si is not None and getattr(si, "point", 0) else 0.0
+        except Exception:
+            point = 0.0
+        slp = int(self.sl_spin.value())
+        tpp = int(self.tp_spin.value())
+        if point <= 0 or (slp <= 0 and tpp <= 0):
+            return 0.0, 0.0
+        if ref_price is None:
+            tk = self.manager.current_tick(self.symbol)
+            if tk is None:
+                return 0.0, 0.0
+            ref_price = float(tk.ask) if is_long else float(tk.bid)
+        sl = tp = 0.0
+        if slp > 0:
+            sl = ref_price - slp * point if is_long else ref_price + slp * point
+        if tpp > 0:
+            tp = ref_price + tpp * point if is_long else ref_price - tpp * point
+        return float(sl), float(tp)
+
     def execute_long(self):
-        r = self.trader.buy(self._volume(), comment="w_long")
+        sl, tp = self._default_sltp_prices(True)
+        r = self.trader.buy(self._volume(), sl=sl, tp=tp, comment="w_long")
         self.refresh_positions()
         self._msg(f"{self.symbol} 做多 {'✓' if r.ok else '✗'} {r.retcode_text}" + (f" @ {r.price:.2f}" if r.ok else ""))
 
     def execute_short(self):
-        r = self.trader.sell(self._volume(), comment="s_short")
+        sl, tp = self._default_sltp_prices(False)
+        r = self.trader.sell(self._volume(), sl=sl, tp=tp, comment="s_short")
         self.refresh_positions()
         self._msg(f"{self.symbol} 做空 {'✓' if r.ok else '✗'} {r.retcode_text}" + (f" @ {r.price:.2f}" if r.ok else ""))
 
@@ -1540,10 +1598,12 @@ class ChartWindow(QMdiSubWindow):
         chosen = menu.exec(self.plot.viewport().mapToGlobal(pos))
         if chosen == act_order:
             if above:
-                r = self.trader.sell_limit(self._volume(), price, comment="ctx_sell_limit")
+                sl, tp = self._default_sltp_prices(False, ref_price=price)
+                r = self.trader.sell_limit(self._volume(), price, sl=sl, tp=tp, comment="ctx_sell_limit")
                 self._msg(f"卖出限价 @ {price:.2f} {'✓' if r.ok else '✗'} {r.retcode_text}")
             else:
-                r = self.trader.buy_limit(self._volume(), price, comment="ctx_buy_limit")
+                sl, tp = self._default_sltp_prices(True, ref_price=price)
+                r = self.trader.buy_limit(self._volume(), price, sl=sl, tp=tp, comment="ctx_buy_limit")
                 self._msg(f"买入限价 @ {price:.2f} {'✓' if r.ok else '✗'} {r.retcode_text}")
         elif chosen == act_alert:
             if self.add_alert:
@@ -1603,7 +1663,7 @@ class ReplayChartWindow(QMdiSubWindow):
             return
         super().contextMenuEvent(ev)
 
-    def __init__(self, engine):
+    def __init__(self, engine, sltp=None, on_sltp_changed=None):
         super().__init__()
         self.engine = engine
         self.on_close = None
@@ -1649,6 +1709,28 @@ class ReplayChartWindow(QMdiSubWindow):
         self.half_btn.clicked.connect(self._half_volume)
         self.half_btn.setToolTip("手数 /2（快捷键 E）")
         strip_lay.addWidget(self.half_btn)
+        strip_lay.addWidget(QLabel("止损"))
+        self.sl_spin = QSpinBox()
+        self.sl_spin.setRange(0, 1000000)
+        self.sl_spin.setSingleStep(10)
+        self.sl_spin.setSuffix(" 点")
+        self.sl_spin.setFixedWidth(78)
+        self.sl_spin.setToolTip("默认止损（点）；0 = 不设；按品种记忆")
+        strip_lay.addWidget(self.sl_spin)
+        strip_lay.addWidget(QLabel("止盈"))
+        self.tp_spin = QSpinBox()
+        self.tp_spin.setRange(0, 1000000)
+        self.tp_spin.setSingleStep(10)
+        self.tp_spin.setSuffix(" 点")
+        self.tp_spin.setFixedWidth(78)
+        self.tp_spin.setToolTip("默认止盈（点）；0 = 不设；按品种记忆")
+        strip_lay.addWidget(self.tp_spin)
+        if sltp:
+            self.sl_spin.setValue(int(sltp.get("sl", 0)))
+            self.tp_spin.setValue(int(sltp.get("tp", 0)))
+        self._on_sltp_changed = on_sltp_changed
+        self.sl_spin.valueChanged.connect(self._on_sltp_spin_changed)
+        self.tp_spin.valueChanged.connect(self._on_sltp_spin_changed)
         self.long_only = QCheckBox("只做多")
         self.long_only.toggled.connect(self._on_long_only_toggled)
         strip_lay.addWidget(self.long_only)
@@ -1929,6 +2011,14 @@ class ReplayChartWindow(QMdiSubWindow):
             self._act_curve.set_bucket_tier(tier_bucket)   # 只更新档位，x/y 不动
         self.curve.setVisible(False)
 
+    def _on_sltp_spin_changed(self, *args):
+        cb = getattr(self, "_on_sltp_changed", None)
+        if cb is not None:
+            try:
+                cb(self.sl_spin.value(), self.tp_spin.value())
+            except Exception:
+                pass
+
     def _on_long_only_toggled(self, checked):
         if checked and self.short_only.isChecked():
             self.short_only.setChecked(False)   # 只做多 / 只做空 互斥
@@ -1981,6 +2071,28 @@ class ReplayChartWindow(QMdiSubWindow):
         self._marker_signature = None
         QTimer.singleShot(0, self.refresh)   # 延迟重绘，避免销毁正在点击的标签
 
+    def _default_sltp_prices(self, is_long, ref_price):
+        """回放：按「止损/止盈（点）」把相对点数换算成绝对价；0 → 不设。"""
+        slp = int(self.sl_spin.value())
+        tpp = int(self.tp_spin.value())
+        if slp <= 0 and tpp <= 0:
+            return 0.0, 0.0
+        mw = getattr(self, "_mainwin", None)
+        point = 0.0
+        try:
+            si = mw.manager.symbol_info(self.engine.symbol) if mw is not None else None
+            point = float(si.point) if si is not None and getattr(si, "point", 0) else 0.0
+        except Exception:
+            point = 0.0
+        if point <= 0:
+            return 0.0, 0.0
+        sl = tp = 0.0
+        if slp > 0:
+            sl = ref_price - slp * point if is_long else ref_price + slp * point
+        if tpp > 0:
+            tp = ref_price + tpp * point if is_long else ref_price - tpp * point
+        return float(sl), float(tp)
+
     def _close_position(self, ticket):
         self.engine.add_action({"type": "close_ticket", "ticket": ticket})
         self._marker_signature = None
@@ -2026,9 +2138,11 @@ class ReplayChartWindow(QMdiSubWindow):
         if chosen == act_order:
             vol = self.volume_spin.value()
             if above:
-                self.engine.add_action({"type": "sell_limit", "volume": vol, "price": price})
+                sl, tp = self._default_sltp_prices(False, price)
+                self.engine.add_action({"type": "sell_limit", "volume": vol, "price": price, "sl": sl, "tp": tp})
             else:
-                self.engine.add_action({"type": "buy_limit", "volume": vol, "price": price})
+                sl, tp = self._default_sltp_prices(True, price)
+                self.engine.add_action({"type": "buy_limit", "volume": vol, "price": price, "sl": sl, "tp": tp})
             self._marker_signature = None
             QTimer.singleShot(0, self.refresh)
 
@@ -2218,6 +2332,8 @@ class MainWindow(QMainWindow):
         self.trader = Trader(symbol="XAUUSD")
         self.charts = {}
         self.alerts = []
+        self.sltp_defaults = {}          # 每个品种单独的默认止损/止盈（点）：{symbol: {"sl": n, "tp": n}}
+        self.sltp_global = {"sl": 0, "tp": 0}   # 全局默认（未单独设置的品种）
         self.favorites = []
         self.list_mode = "fav"   # 侧栏列表当前显示：收藏/搜索
         self.replay_engine = None
@@ -2434,6 +2550,7 @@ class MainWindow(QMainWindow):
         m_win.addAction("级联", self._cascade_windows)
         m_pers = mb.addMenu("个性化")
         m_pers.addAction("自动缩放(全图)", self._view_all)
+        m_pers.addAction("默认止盈止损…", self._edit_default_sltp)
 
     def _view_all(self):
         cw = self._active_chart()
@@ -2619,6 +2736,60 @@ class MainWindow(QMainWindow):
         if isinstance(sw, ChartWindow):
             return sw
         return self.last_chart
+
+    # ---------- 默认止损/止盈（点） ----------
+    def _sltp_for(self, symbol):
+        d = self.sltp_defaults.get(symbol)
+        if d is not None:
+            return dict(d)
+        return dict(self.sltp_global)
+
+    def _remember_sltp(self, symbol, sl, tp):
+        """图表窗口里改了「止损/止盈(点)」→ 按品种记住。"""
+        self.sltp_defaults[symbol] = {"sl": int(sl), "tp": int(tp)}
+
+    def _edit_default_sltp(self):
+        """个性化 → 默认止盈止损…：全局默认（未单独设置的品种用）。"""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("默认止盈止损（点）")
+        lay = QFormLayout(dlg)
+        sl_spin = QSpinBox()
+        sl_spin.setRange(0, 1000000)
+        sl_spin.setSingleStep(10)
+        sl_spin.setSuffix(" 点")
+        tp_spin = QSpinBox()
+        tp_spin.setRange(0, 1000000)
+        tp_spin.setSingleStep(10)
+        tp_spin.setSuffix(" 点")
+        sl_spin.setValue(int(self.sltp_global.get("sl", 0)))
+        tp_spin.setValue(int(self.sltp_global.get("tp", 0)))
+        lay.addRow("止损", sl_spin)
+        lay.addRow("止盈", tp_spin)
+        note = QLabel("全局默认：新开品种 / 没单独设置过的品种使用（0 = 不设）。\n"
+                      "在图表顶部控制条改过的品种按品种记忆，不会被这里覆盖。")
+        note.setWordWrap(True)
+        lay.addRow(note)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        lay.addRow(btns)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.sltp_global = {"sl": int(sl_spin.value()), "tp": int(tp_spin.value())}
+            self._apply_global_sltp()
+            self.save_layout()
+
+    def _apply_global_sltp(self):
+        """把新的全局默认推给还没单独设置的图表窗口（屏蔽信号，避免被记成单独设置）。"""
+        for sym, cw in list(self.charts.items()):
+            if sym in self.sltp_defaults:
+                continue
+            try:
+                for spin, v in ((cw.sl_spin, self.sltp_global["sl"]), (cw.tp_spin, self.sltp_global["tp"])):
+                    spin.blockSignals(True)
+                    spin.setValue(int(v))
+                    spin.blockSignals(False)
+            except Exception:
+                pass
 
     def _on_long(self):
         if self._text_input_focused():
@@ -2841,7 +3012,9 @@ class MainWindow(QMainWindow):
         cw = ChartWindow(self.manager, symbol,
                          notify=self._notify,
                          add_alert=self.add_alert,
-                         get_alerts=lambda: self.alerts)
+                         get_alerts=lambda: self.alerts,
+                         sltp=self._sltp_for(symbol),
+                         on_sltp_changed=lambda sl, tp, sym=symbol: self._remember_sltp(sym, sl, tp))
         cw._mainwin = self
         cw.destroyed.connect(lambda *args, sym=symbol: self.charts.pop(sym, None))
         self.mdi.addSubWindow(cw)
@@ -2862,6 +3035,8 @@ class MainWindow(QMainWindow):
             "symbols": [s for s in self.charts.keys() if s in charts_geo],
             "charts": charts_geo,
             "favorites": self.favorites,
+            "sltp_defaults": self.sltp_defaults,
+            "sltp_global": self.sltp_global,
             "dock_state": bytes(self.saveState()).hex(),
         }
         try:
@@ -2882,6 +3057,15 @@ class MainWindow(QMainWindow):
             if state.get("maximized"):
                 self.showMaximized()
             self.favorites = state.get("favorites", [])
+            sltp_def = state.get("sltp_defaults")
+            if isinstance(sltp_def, dict):
+                self.sltp_defaults = {}
+                for k, v in sltp_def.items():
+                    if isinstance(v, dict):
+                        self.sltp_defaults[k] = {"sl": int(v.get("sl", 0)), "tp": int(v.get("tp", 0))}
+            sltp_g = state.get("sltp_global")
+            if isinstance(sltp_g, dict):
+                self.sltp_global = {"sl": int(sltp_g.get("sl", 0)), "tp": int(sltp_g.get("tp", 0))}
             for sym in state.get("symbols", []):
                 self._open_symbol(sym)
             for sym, g in state.get("charts", {}).items():
@@ -3308,7 +3492,10 @@ class MainWindow(QMainWindow):
 
         self.replay_engine = ReplayEngine(symbol, tm, bid, ask, make_account)
         self.simulation_mode = True
-        self.replay_chart = ReplayChartWindow(self.replay_engine)
+        self.replay_chart = ReplayChartWindow(
+            self.replay_engine,
+            sltp=self._sltp_for(symbol),
+            on_sltp_changed=lambda sl, tp, sym=symbol: self._remember_sltp(sym, sl, tp))
         self.replay_chart._mainwin = self
         self.mdi.addSubWindow(self.replay_chart)
         self.replay_chart.on_close = self._on_replay_chart_destroyed
@@ -3533,11 +3720,14 @@ class MainWindow(QMainWindow):
         eng = self.replay_engine
         if eng is None:
             return
-        vol = self.replay_chart.volume_spin.value() if self.replay_chart is not None else DEFAULT_VOLUME
+        rc = self.replay_chart
+        vol = rc.volume_spin.value() if rc is not None else DEFAULT_VOLUME
         if direction == "buy":
-            eng.add_action({"type": "buy", "volume": vol})
+            sl, tp = rc._default_sltp_prices(True, eng.current_mid()) if rc is not None else (0.0, 0.0)
+            eng.add_action({"type": "buy", "volume": vol, "sl": sl, "tp": tp})
         elif direction == "sell":
-            eng.add_action({"type": "sell", "volume": vol})
+            sl, tp = rc._default_sltp_prices(False, eng.current_mid()) if rc is not None else (0.0, 0.0)
+            eng.add_action({"type": "sell", "volume": vol, "sl": sl, "tp": tp})
         elif direction == "close":
             eng.add_action({"type": "close", "volume": vol})
         elif direction == "close_long":
