@@ -1394,9 +1394,10 @@ class ChartWindow(QMdiSubWindow):
                 self.entry_lines.append(line)
                 # 挂单拖拽按钮：拖动改挂单价格，松手生效
                 order_name = {2: "买限价", 3: "卖限价", 4: "买止损", 5: "卖止损"}.get(o.type, "挂单")
-                SLTPButton(line, prefix=f"{order_name} {o.volume_current}",
+                SLTPButton(line, prefix=f"× {order_name} {o.volume_current}",
                            move_line=True,
                            on_finish=lambda price, oo=o: self._modify_order(oo.ticket, price),
+                           on_cancel=lambda oo=o: self._cancel_order(oo.ticket),
                            position=0.95, color=color, fill="#1a1a1a",
                            anchors=[(1, 0.5), (1, 0.5)])
         except Exception:
@@ -1451,6 +1452,12 @@ class ChartWindow(QMdiSubWindow):
         """拖动挂单按钮松手：修改挂单价格。"""
         r = self.trader.modify_pending(ticket, price)
         self._msg(f"改挂单 {'✓' if r.ok else '✗'} {r.retcode_text}")
+        QTimer.singleShot(0, self.refresh_positions)
+
+    def _cancel_order(self, ticket):
+        """点击挂单标签上的 ×：撤掉该挂单。"""
+        r = self.trader.cancel(ticket)
+        self._msg(f"撤单 {'✓' if r.ok else '✗'} {r.retcode_text}")
         QTimer.singleShot(0, self.refresh_positions)
 
     def refresh_deals(self):
@@ -1997,6 +2004,12 @@ class ReplayChartWindow(QMdiSubWindow):
         if not ok:
             QApplication.beep()
 
+    def _cancel_order(self, ticket):
+        """点击挂单标签上的 ×：撤掉该模拟挂单（记入操作历史，可回滚）。"""
+        self.engine.add_action({"type": "cancel_order", "ticket": ticket})
+        self._marker_signature = None
+        QTimer.singleShot(0, self.refresh)
+
     def _show_context_menu(self, pos):
         if getattr(self.vb, "_suppress_context", False):
             self.vb._suppress_context = False   # 矩形菜单已弹出，跳过挂单菜单
@@ -2166,9 +2179,10 @@ class ReplayChartWindow(QMdiSubWindow):
             self.plot.addItem(line, ignoreBounds=True)
             self.pos_lines.append(line)
             # 挂单拖拽按钮：拖动改挂单价格，松手生效
-            SLTPButton(line, prefix=f"{'买限价' if o.is_buy else '卖限价'} {o.volume}",
+            SLTPButton(line, prefix=f"× {'买限价' if o.is_buy else '卖限价'} {o.volume}",
                        move_line=True,
                        on_finish=lambda price, oo=o: self._modify_order(oo.ticket, price),
+                       on_cancel=lambda oo=o: self._cancel_order(oo.ticket),
                        position=0.95, color=color, fill="#1a1a1a",
                        anchors=[(1, 0.5), (1, 0.5)])
         for p, exit_price, profit, close_time in acc.deals:
@@ -3020,7 +3034,7 @@ class MainWindow(QMainWindow):
         if self.simulation_mode and self.replay_engine is not None:
             acc = self.replay_engine.account
             if is_order:
-                acc.cancel(ticket)
+                self.replay_engine.add_action({"type": "cancel_order", "ticket": ticket})
             else:
                 acc.close(ticket, self.replay_engine.current_mid(), self.replay_engine.current_time_ms())
             QTimer.singleShot(0, self._refresh_panels)   # 延迟刷新，避免销毁正在点击的按钮

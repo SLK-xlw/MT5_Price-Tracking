@@ -232,6 +232,8 @@ class ReplayEngine:
             acc.set_sl_tp(action["ticket"], sl, tp)
         elif t == "modify_order":
             acc.modify_order(action["ticket"], action["price"])
+        elif t == "cancel_order":
+            acc.cancel(action["ticket"])
 
     def add_action(self, action):
         """记录一次手动操作并立即应用到当前账户。"""
