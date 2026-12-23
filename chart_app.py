@@ -4,7 +4,7 @@
   题头（工具栏）：账户信息 + 连接状态 + 手数 + 重连按钮
   左侧（QDockWidget）：品种搜索 + 收藏 + 最近
   中央（QMdiArea）：每个品种一个独立子窗口，可拖拽/缩放/平铺
-  底部（QDockWidget）：订单（当前/历史/预警）+ 历史回放
+  底部（QDockWidget）：订单（当前/历史/预警）｜回放（独立 dock，与订单同级、底部标签可切）
 数据流：打开时拉当天历史 + 每 500ms 轮询追加实时 tick（边展示边落盘）
 """
 import sys
@@ -3205,6 +3205,13 @@ class MainWindow(QMainWindow):
             dock_hex = state.get("dock_state")
             if dock_hex:
                 self.restoreState(QByteArray(bytes.fromhex(dock_hex)))
+                # 旧版存档里没有独立的「回放」dock：保证它和「订单」同组（底部标签可切）
+                try:
+                    if self.replay_dock not in self.tabifiedDockWidgets(self.orders_dock):
+                        self.tabifyDockWidget(self.orders_dock, self.replay_dock)
+                        self.orders_dock.raise_()
+                except Exception:
+                    pass
         except Exception:
             pass
         self._refresh_fav_list()
@@ -3219,6 +3226,7 @@ class MainWindow(QMainWindow):
     def _build_positions_panel(self):
         dock = QDockWidget("订单", self)
         dock.setObjectName("orders_dock")
+        self.orders_dock = dock
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
         self.tabs = QTabWidget()
         self.pos_table = QTableWidget(0, 9)
@@ -3259,9 +3267,17 @@ class MainWindow(QMainWindow):
         alert_lay.addWidget(self.alert_table)
         self.tabs.addTab(alert_w, "预警")
 
-        self.tabs.addTab(self._build_replay_tab(), "回放")
         dock.setWidget(self.tabs)
         self.addDockWidget(Qt.BottomDockWidgetArea, dock)
+
+        # 回放：独立 dock（与「订单」同级别），不再塞在订单的标签页里
+        self.replay_dock = QDockWidget("回放", self)
+        self.replay_dock.setObjectName("replay_dock")
+        self.replay_dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        self.replay_dock.setWidget(self._build_replay_tab())
+        self.addDockWidget(Qt.BottomDockWidgetArea, self.replay_dock)
+        self.tabifyDockWidget(dock, self.replay_dock)
+        dock.raise_()   # 默认显示「订单」页（回放页在旁边的 dock 标签上）
 
     def refresh_positions_panel(self):
         pos_rows = []     # (cells, ticket, is_long)
