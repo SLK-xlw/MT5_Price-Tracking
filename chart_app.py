@@ -3056,12 +3056,27 @@ class MainWindow(QMainWindow):
         eq_w = QWidget()
         eq_lay = QVBoxLayout(eq_w)
         eq_lay.setContentsMargins(0, 0, 0, 0)
+        # 第一行：模式（当天 / 回放模拟）+ 日历（点开选日期，看那一天）
+        eq_top = QHBoxLayout()
+        eq_top.setContentsMargins(4, 4, 4, 0)
         # 资金曲线副图（可切换：模拟回测 / 当天真实账户）
         self.equity_mode = QComboBox()
         self.equity_mode.addItem("当天", "today")   # 默认：真实账户当日盈亏
         self.equity_mode.addItem("模拟", "sim")
         self.equity_mode.currentIndexChanged.connect(self._on_equity_mode_changed)
-        eq_lay.addWidget(self.equity_mode)
+        eq_top.addWidget(self.equity_mode, 1)
+        self.equity_date = QDateEdit(QDate.currentDate())
+        self.equity_date.setDisplayFormat("yyyy-MM-dd")
+        self.equity_date.setCalendarPopup(True)
+        self.equity_date.setMaximumDate(QDate.currentDate())
+        self.equity_date.setToolTip("点开日历选一天，查看那一天的盈亏曲线")
+        self.equity_date.dateChanged.connect(self._on_equity_date_changed)
+        eq_top.addWidget(self.equity_date)
+        eq_lay.addLayout(eq_top)
+        self.equity_pnl_label = QLabel("")
+        self.equity_pnl_label.setContentsMargins(6, 2, 6, 2)
+        self.equity_pnl_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        eq_lay.addWidget(self.equity_pnl_label)
         eq_axis = pg.DateAxisItem(orientation="bottom", utcOffset=2 * 3600)
         self.equity_plot = pg.PlotWidget(axisItems={"bottom": eq_axis})
         self.equity_plot.setBackground("#0d0d0d")
@@ -3843,6 +3858,9 @@ class MainWindow(QMainWindow):
     def _update_sim_equity(self):
         eng = self.replay_engine
         if eng is None:
+            self.equity_curve.setData([], [])
+            self.equity_pnl_label.setText("模拟：未开始回放")
+            self.equity_pnl_label.setStyleSheet("")
             return
         acc = eng.account
         deals = sorted(acc.deals, key=lambda d: d[3])   # [(pos, exit_price, profit, close_time)]
@@ -3863,15 +3881,52 @@ class MainWindow(QMainWindow):
         xs.append(current_x)
         ys.append(running + floating)
         self.equity_curve.setData(xs, ys)
+        total = running + floating
+        col = "#00c853" if total >= 0 else "#ff5252"
+        self.equity_pnl_label.setText(f"模拟盈亏 {total:+.2f}")
+        self.equity_pnl_label.setStyleSheet(f"color: {col}; font-weight: bold;")
 
     def _update_today_equity(self):
-        xs, ys = self._today_equity_curve()
-        if xs:
-            self.equity_curve.setData(xs, ys)
+        day = self._selected_equity_day()
+        xs, ys, realized, floating = self._day_equity_curve(day)
+        self.equity_curve.setData(xs, ys)
+        total = realized + floating
+        col = "#00c853" if total >= 0 else "#ff5252"
+        today = QDate.currentDate().toPython()
+        if day == today:
+            txt = f"当日盈亏 {total:+.2f}  ·  已实现 {realized:+.2f} · 浮动 {floating:+.2f}"
+        else:
+            txt = f"{day.month}月{day.day}日 盈亏 {total:+.2f}  ·  已实现 {realized:+.2f}"
+        self.equity_pnl_label.setText(txt)
+        self.equity_pnl_label.setStyleSheet(f"color: {col}; font-weight: bold;")
 
-    def _today_equity_curve(self):
-        """真实账户今天的当日盈亏曲线（从当日第一笔订单到最新，阶梯式累加 + 当前浮盈）。"""
-        deals = sorted(self.manager.today_all_deals(), key=lambda p: p[1].time)
+    def _selected_equity_day(self):
+        try:
+            return self.equity_date.date().toPython()
+        except Exception:
+            return QDate.currentDate().toPython()
+
+    def _equity_deals_for_day(self, day):
+        """非今天：按日期取已平仓成交（缓存，免得每秒都去查 MT5）。"""
+        cache = getattr(self, "_equity_day_cache", None)
+        if cache is None:
+            cache = self._equity_day_cache = {}
+        key = day.isoformat()
+        if key not in cache:
+            try:
+                cache[key] = list(self.manager.deals_for_day(day) or [])
+            except Exception:
+                cache[key] = []
+        return cache[key]
+
+    def _day_equity_curve(self, day):
+        """真实账户某一天的当日盈亏曲线（阶梯累加；选今天时加当前浮盈）。
+        返回 (xs, ys, 已实现盈亏, 浮动盈亏)。"""
+        today = QDate.currentDate().toPython()
+        if day == today:
+            deals = sorted(self.manager.today_all_deals(), key=lambda p: p[1].time)
+        else:
+            deals = sorted(self._equity_deals_for_day(day), key=lambda p: p[1].time)
         xs, ys = [], []
         running = 0.0
         if deals:
@@ -3883,13 +3938,21 @@ class MainWindow(QMainWindow):
             running += exit_.profit
             xs.append((exit_.time_msc - SERVER_OFFSET_MS) / 1000.0)
             ys.append(running)
-        floating = sum(p.profit for p in self.manager.all_positions())
-        now_x = time.time()
-        xs.append(now_x)
-        ys.append(running + floating)
-        return xs, ys
+        floating = 0.0
+        if day == today:
+            floating = sum(p.profit for p in self.manager.all_positions())
+            xs.append(time.time())
+            ys.append(running + floating)
+        return xs, ys, running, floating
+
+    def _on_equity_date_changed(self, *args):
+        self._update_equity_curve()
 
     def _on_equity_mode_changed(self):
+        try:
+            self.equity_date.setEnabled(self.equity_mode.currentData() == "today")
+        except Exception:
+            pass
         self._update_equity_curve()
 
     def _replay_order(self, direction):

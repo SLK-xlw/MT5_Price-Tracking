@@ -148,8 +148,18 @@ class SymbolManager:
         if not self._connected:
             return []
         now = datetime.now(SERVER_TZ).replace(tzinfo=timezone.utc)
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        deals = mt5.history_deals_get(start, now)
+        return self.deals_for_day(now.date())
+
+    def deals_for_day(self, day):
+        """某一天（服务器日期 datetime.date）跨品种的已平仓完整成交 [(entry, exit)]。"""
+        if not self._connected:
+            return []
+        start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+        now = datetime.now(SERVER_TZ).replace(tzinfo=timezone.utc)
+        end = min(start + timedelta(days=1), now)   # 今天只查到当前时刻；未来日期为空
+        if end <= start:
+            return []
+        deals = mt5.history_deals_get(start, end)
         if not deals:
             return []
         groups = {}
