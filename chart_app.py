@@ -2,7 +2,7 @@
 
 布局：
   题头（工具栏）：账户信息 + 连接状态 + 手数 + 重连按钮
-  左侧（QDockWidget）：品种搜索 + 收藏 + 最近
+  左侧（QDockWidget）：交易品种（搜索/收藏）｜盈亏图表（当天/模拟）——两个独立 dock，可关可拖
   中央（QMdiArea）：每个品种一个独立子窗口，可拖拽/缩放/平铺
   底部（QDockWidget）：订单（当前/历史/预警）｜回放（独立 dock，与订单同级、底部标签可切）
 数据流：打开时拉当天历史 + 每 500ms 轮询追加实时 tick（边展示边落盘）
@@ -2396,6 +2396,7 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_sidebar()
         self._build_positions_panel()
+        self._add_dock_menu_actions()
 
         self.status_timer = QTimer(self)
         self.status_timer.timeout.connect(self._refresh_status)
@@ -2588,6 +2589,8 @@ class MainWindow(QMainWindow):
         self.act_tabbed.toggled.connect(self._on_tabbed_toggled)
         m_win.addAction("平铺", self._tile_windows)
         m_win.addAction("级联", self._cascade_windows)
+        m_win.addSeparator()
+        self._dock_menu = m_win   # 面板显示开关（dock 建好后由 _add_dock_menu_actions 填）
         m_pers = mb.addMenu("个性化")
         m_pers.addAction("自动缩放(全图)", self._view_all)
         m_pers.addAction("默认止盈止损…", self._edit_default_sltp)
@@ -2597,6 +2600,13 @@ class MainWindow(QMainWindow):
         cw = self._active_chart()
         if cw:
             cw.plot.getPlotItem().autoRange()
+
+    def _add_dock_menu_actions(self):
+        """窗口菜单 → 各面板显示开关（被 × 关掉后，从这里再调出来）。"""
+        for dock in (self.symbols_dock, self.equity_dock, self.orders_dock, self.replay_dock):
+            act = dock.toggleViewAction()
+            act.setText(dock.windowTitle())
+            self._dock_menu.addAction(act)
 
     def _on_tabbed_toggled(self, on):
         if on:
@@ -3014,7 +3024,9 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self):
         dock = QDockWidget("交易品种", self)
         dock.setObjectName("symbols_dock")
-        dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        self.symbols_dock = dock
+        dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable
+                         | QDockWidget.DockWidgetClosable)
         container = QWidget()
         lay = QVBoxLayout(container)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -3032,12 +3044,24 @@ class MainWindow(QMainWindow):
         self.listbox.customContextMenuRequested.connect(self._list_context_menu)
         search_lay.addWidget(self.listbox)
         lay.addWidget(search_w, 1)
+        dock.setWidget(container)
+        self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+
+        # 盈亏图表：独立 dock（和 交易品种 / 订单 / 回放 同级，可拖动、可关闭）
+        eq_dock = QDockWidget("盈亏图表", self)
+        eq_dock.setObjectName("equity_dock")
+        self.equity_dock = eq_dock
+        eq_dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable
+                            | QDockWidget.DockWidgetClosable)
+        eq_w = QWidget()
+        eq_lay = QVBoxLayout(eq_w)
+        eq_lay.setContentsMargins(0, 0, 0, 0)
         # 资金曲线副图（可切换：模拟回测 / 当天真实账户）
         self.equity_mode = QComboBox()
         self.equity_mode.addItem("当天", "today")   # 默认：真实账户当日盈亏
         self.equity_mode.addItem("模拟", "sim")
         self.equity_mode.currentIndexChanged.connect(self._on_equity_mode_changed)
-        lay.addWidget(self.equity_mode)
+        eq_lay.addWidget(self.equity_mode)
         eq_axis = pg.DateAxisItem(orientation="bottom", utcOffset=2 * 3600)
         self.equity_plot = pg.PlotWidget(axisItems={"bottom": eq_axis})
         self.equity_plot.setBackground("#0d0d0d")
@@ -3047,9 +3071,10 @@ class MainWindow(QMainWindow):
         self.equity_plot.setMinimumHeight(150)
         self.equity_curve = self.equity_plot.plot([], [], pen=pg.mkPen("#00e676", width=1))
         self.equity_plot.getPlotItem().vb.enableAutoRange(axis="xy", enable=True)
-        lay.addWidget(self.equity_plot)
-        dock.setWidget(container)
-        self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+        eq_lay.addWidget(self.equity_plot)
+        eq_dock.setWidget(eq_w)
+        self.addDockWidget(Qt.LeftDockWidgetArea, eq_dock)
+        self.splitDockWidget(dock, eq_dock, Qt.Vertical)   # 放在「交易品种」下面
 
     def _on_search_text_changed(self, text):
         if not text.strip():
@@ -3227,7 +3252,8 @@ class MainWindow(QMainWindow):
         dock = QDockWidget("订单", self)
         dock.setObjectName("orders_dock")
         self.orders_dock = dock
-        dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable
+                         | QDockWidget.DockWidgetClosable)
         self.tabs = QTabWidget()
         self.pos_table = QTableWidget(0, 9)
         self.pos_table.setHorizontalHeaderLabels(["品种", "类型", "手数", "开仓价", "现价", "盈亏", "SL", "TP", ""])
@@ -3273,7 +3299,8 @@ class MainWindow(QMainWindow):
         # 回放：独立 dock（与「订单」同级别），不再塞在订单的标签页里
         self.replay_dock = QDockWidget("回放", self)
         self.replay_dock.setObjectName("replay_dock")
-        self.replay_dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        self.replay_dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable
+                                     | QDockWidget.DockWidgetClosable)
         self.replay_dock.setWidget(self._build_replay_tab())
         self.addDockWidget(Qt.BottomDockWidgetArea, self.replay_dock)
         self.tabifyDockWidget(dock, self.replay_dock)
