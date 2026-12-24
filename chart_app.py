@@ -875,7 +875,7 @@ class ChartWindow(QMdiSubWindow):
         super().contextMenuEvent(ev)
 
     def __init__(self, manager, symbol, notify=None, get_volume=None, add_alert=None, get_alerts=None,
-                 sltp=None, on_sltp_changed=None):
+                 sltp=None, on_sltp_changed=None, volume=None, on_volume_changed=None):
         super().__init__()
         self.manager = manager
         self.symbol = symbol
@@ -942,6 +942,13 @@ class ChartWindow(QMdiSubWindow):
         self.volume_spin.setValue(DEFAULT_VOLUME)
         self.volume_spin.setFixedWidth(80)
         strip_lay.addWidget(self.volume_spin)
+        if volume is not None:
+            try:
+                self.volume_spin.setValue(float(volume))
+            except Exception:
+                pass
+        self._on_volume_changed = on_volume_changed
+        self.volume_spin.valueChanged.connect(self._on_volume_spin_changed)
         self.double_btn = QPushButton("×2")
         self.double_btn.setFixedWidth(38)
         self.double_btn.clicked.connect(self._double_volume)
@@ -1312,6 +1319,14 @@ class ChartWindow(QMdiSubWindow):
             self.plot.addItem(self._act_curve, ignoreBounds=True)
         self._act_curve.set_data(x, self.prices, bidx, tier_bucket)
         self.curve.setVisible(False)
+
+    def _on_volume_spin_changed(self, *args):
+        cb = getattr(self, "_on_volume_changed", None)
+        if cb is not None:
+            try:
+                cb(float(self.volume_spin.value()))
+            except Exception:
+                pass
 
     def _on_sltp_spin_changed(self, *args):
         cb = getattr(self, "_on_sltp_changed", None)
@@ -1702,7 +1717,7 @@ class ReplayChartWindow(QMdiSubWindow):
             return
         super().contextMenuEvent(ev)
 
-    def __init__(self, engine, sltp=None, on_sltp_changed=None):
+    def __init__(self, engine, sltp=None, on_sltp_changed=None, volume=None, on_volume_changed=None):
         super().__init__()
         self.engine = engine
         self.on_close = None
@@ -1738,6 +1753,13 @@ class ReplayChartWindow(QMdiSubWindow):
         self.volume_spin.setValue(DEFAULT_VOLUME)
         self.volume_spin.setFixedWidth(80)
         strip_lay.addWidget(self.volume_spin)
+        if volume is not None:
+            try:
+                self.volume_spin.setValue(float(volume))
+            except Exception:
+                pass
+        self._on_volume_changed = on_volume_changed
+        self.volume_spin.valueChanged.connect(self._on_volume_spin_changed)
         self.double_btn = QPushButton("×2")
         self.double_btn.setFixedWidth(38)
         self.double_btn.clicked.connect(self._double_volume)
@@ -2049,6 +2071,14 @@ class ReplayChartWindow(QMdiSubWindow):
         else:
             self._act_curve.set_bucket_tier(tier_bucket)   # 只更新档位，x/y 不动
         self.curve.setVisible(False)
+
+    def _on_volume_spin_changed(self, *args):
+        cb = getattr(self, "_on_volume_changed", None)
+        if cb is not None:
+            try:
+                cb(float(self.volume_spin.value()))
+            except Exception:
+                pass
 
     def _on_sltp_spin_changed(self, *args):
         cb = getattr(self, "_on_sltp_changed", None)
@@ -2373,6 +2403,7 @@ class MainWindow(QMainWindow):
         self.alerts = []
         self.sltp_defaults = {}          # 每个品种单独的默认止损/止盈（点）：{symbol: {"sl": n, "tp": n}}
         self.sltp_global = {"sl": 0, "tp": 0}   # 全局默认（未单独设置的品种）
+        self.volume_defaults = {}        # 手数（按品种记住）：{symbol: 手数}
         self.shortcut_keys = {k: d for k, _label, d in SHORTCUT_DEFS}   # 可自定义快捷键
         self.favorites = []
         self.list_mode = "fav"   # 侧栏列表当前显示：收藏/搜索
@@ -2882,6 +2913,23 @@ class MainWindow(QMainWindow):
         """图表窗口里改了「止损/止盈(点)」→ 按品种记住。"""
         self.sltp_defaults[symbol] = {"sl": int(sl), "tp": int(tp)}
 
+    # ---------- 手数（按品种记住，重启不丢） ----------
+    def _volume_for(self, symbol):
+        v = self.volume_defaults.get(symbol)
+        try:
+            v = float(v)
+        except Exception:
+            return DEFAULT_VOLUME
+        if v <= 0:
+            return DEFAULT_VOLUME
+        return v
+
+    def _remember_volume(self, symbol, volume):
+        try:
+            self.volume_defaults[symbol] = float(volume)
+        except Exception:
+            pass
+
     def _edit_default_sltp(self):
         """个性化 → 默认止盈止损…：全局默认（未单独设置的品种用）。"""
         dlg = QDialog(self)
@@ -3178,7 +3226,9 @@ class MainWindow(QMainWindow):
                          add_alert=self.add_alert,
                          get_alerts=lambda: self.alerts,
                          sltp=self._sltp_for(symbol),
-                         on_sltp_changed=lambda sl, tp, sym=symbol: self._remember_sltp(sym, sl, tp))
+                         on_sltp_changed=lambda sl, tp, sym=symbol: self._remember_sltp(sym, sl, tp),
+                         volume=self._volume_for(symbol),
+                         on_volume_changed=lambda v, sym=symbol: self._remember_volume(sym, v))
         cw._mainwin = self
         cw.destroyed.connect(lambda *args, sym=symbol: self.charts.pop(sym, None))
         self.mdi.addSubWindow(cw)
@@ -3201,6 +3251,7 @@ class MainWindow(QMainWindow):
             "favorites": self.favorites,
             "sltp_defaults": self.sltp_defaults,
             "sltp_global": self.sltp_global,
+            "volume_defaults": self.volume_defaults,
             "shortcuts": self.shortcut_keys,
             "dock_state": bytes(self.saveState()).hex(),
         }
@@ -3231,6 +3282,14 @@ class MainWindow(QMainWindow):
             sltp_g = state.get("sltp_global")
             if isinstance(sltp_g, dict):
                 self.sltp_global = {"sl": int(sltp_g.get("sl", 0)), "tp": int(sltp_g.get("tp", 0))}
+            vol_d = state.get("volume_defaults")
+            if isinstance(vol_d, dict):
+                self.volume_defaults = {}
+                for k, v in vol_d.items():
+                    try:
+                        self.volume_defaults[k] = float(v)
+                    except Exception:
+                        pass
             sc = state.get("shortcuts")
             if isinstance(sc, dict):
                 for k, v in sc.items():
@@ -3686,7 +3745,9 @@ class MainWindow(QMainWindow):
         self.replay_chart = ReplayChartWindow(
             self.replay_engine,
             sltp=self._sltp_for(symbol),
-            on_sltp_changed=lambda sl, tp, sym=symbol: self._remember_sltp(sym, sl, tp))
+            on_sltp_changed=lambda sl, tp, sym=symbol: self._remember_sltp(sym, sl, tp),
+            volume=self._volume_for(symbol),
+            on_volume_changed=lambda v, sym=symbol: self._remember_volume(sym, v))
         self.replay_chart._mainwin = self
         self.mdi.addSubWindow(self.replay_chart)
         self.replay_chart.on_close = self._on_replay_chart_destroyed
