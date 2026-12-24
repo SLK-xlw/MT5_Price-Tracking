@@ -639,109 +639,6 @@ def compute_density(times_sec):
     return centers, norm, 5.0
 
 
-GAME_ZONE_SWING_FRAC = 0.05   # zigzag 波段反转阈值 = 当日价格幅度 × 5%
-GAME_ZONE_TOUCH_MIN = 2       # 至少被波段拐点试探/触碰 2 次才算「多次博弈」
-GAME_ZONE_MAX_BINS = 100
-GAME_ZONE_MAX_ZONES = 10       # 最多画几个博弈区
-
-
-def _zigzag_swings(prices, delta):
-    """zigzag 波段拐点：从极值反转 ≥ delta 就记下一个拐点（不按时间，按实际走势）。"""
-    if prices is None or len(prices) == 0:
-        return []
-    out = []
-    ext = float(prices[0])
-    d = 1
-    for x in prices[1:]:
-        x = float(x)
-        if d >= 0:
-            if x > ext:
-                ext = x
-            elif ext - x >= delta:
-                out.append(ext)
-                d = -1
-                ext = x
-        else:
-            if x < ext:
-                ext = x
-            elif x - ext >= delta:
-                out.append(ext)
-                d = 1
-                ext = x
-    out.append(ext)
-    return out
-
-
-def compute_game_zones(prices, swing_frac=None, touch_min=None, max_bins=None, max_zones=None):
-    """「微观博弈区」（多个）：当天全部 tick，按「波段拐点被试探次数 × 该价位活跃度」联合加权。
-
-    1. 当天全部 tick 的 mid 做 zigzag 波段（反转 ≥ 当日价格幅度 × GAME_ZONE_SWING_FRAC）→
-       每个拐点 = 该价位被试探一次（不按时间，按实际走势的转折）；
-    2. 拐点按价位分箱 → 每箱的「试探次数」（频率）；
-       同时统计每箱的 tick 数（活跃度）；
-    3. 只保留被试 ≥ GAME_ZONE_TOUCH_MIN 次的价位箱；相邻的箱连成一片 → 一个博弈区（多条、窄带）；
-    4. 影响力 = 试探次数 × tick 数（活跃度 × 频率 联合加权），从大到小排序、最多 max_zones 个。
-    返回 list[dict(lo, hi, touches, ticks, score, strength, rank, n)]，数据不足返回 []。
-    """
-    if swing_frac is None:
-        swing_frac = GAME_ZONE_SWING_FRAC
-    if touch_min is None:
-        touch_min = GAME_ZONE_TOUCH_MIN
-    if max_bins is None:
-        max_bins = GAME_ZONE_MAX_BINS
-    if max_zones is None:
-        max_zones = GAME_ZONE_MAX_ZONES
-    if prices is None or len(prices) < 20:
-        return []
-    p = np.asarray(prices, dtype=float)
-    p = p[np.isfinite(p)]
-    if len(p) < 20:
-        return []
-    pmin = float(np.min(p))
-    pmax = float(np.max(p))
-    if pmax <= pmin:
-        return []
-    delta = (pmax - pmin) * swing_frac
-    if delta <= 0:
-        return []
-    swings = _zigzag_swings(p, delta)
-    if len(swings) < 2:
-        return []
-    nb = int(min(max_bins, max(12, int(np.sqrt(len(p))))))
-    touches, edges = np.histogram(np.asarray(swings, dtype=float), bins=nb, range=(pmin, pmax))
-    ticks, _ = np.histogram(p, bins=nb, range=(pmin, pmax))
-    above = touches >= touch_min
-    zones = []
-    i = 0
-    while i < nb:
-        if not above[i]:
-            i += 1
-            continue
-        j = i
-        while j + 1 < nb and above[j + 1]:
-            j += 1
-        nt = int(touches[i:j + 1].sum())
-        nk = int(ticks[i:j + 1].sum())
-        zones.append({
-            "lo": float(edges[i]),
-            "hi": float(edges[j + 1]),
-            "touches": nt,
-            "ticks": nk,
-            "score": float(nt) * float(nk),
-            "n": int(len(p)),
-        })
-        i = j + 1
-    if not zones:
-        return []
-    zones.sort(key=lambda z: z["score"], reverse=True)
-    zones = zones[:max_zones]
-    mx = zones[0]["score"] or 1.0
-    for k, z in enumerate(zones):
-        z["rank"] = k + 1
-        z["strength"] = z["score"] / mx
-    return zones
-
-
 class ActivityCurveItem(pg.GraphicsObject):
     """价格路径：按 5 秒桶活跃度调节线宽/透明度（密集段粗亮，稀疏段细淡）。
 
@@ -1093,10 +990,6 @@ class ChartWindow(QMdiSubWindow):
         self.width_cb = QCheckBox("活跃度线宽")
         self.width_cb.toggled.connect(self._toggle_activity_width)
         strip_lay.addWidget(self.width_cb)
-        self.gamezone_cb = QCheckBox("博弈区")
-        self.gamezone_cb.toggled.connect(self._toggle_game_zone)
-        self.gamezone_cb.setToolTip("按当天全部 tick 的价位频率：围绕最密集价位（POC）、频率 ≥ 全日平均×1.5 的连续价位带")
-        strip_lay.addWidget(self.gamezone_cb)
         strip_lay.addStretch(1)
         container_lay.addWidget(strip)
         container_lay.addWidget(self.plot)
@@ -1111,9 +1004,6 @@ class ChartWindow(QMdiSubWindow):
         self.contract_size = si.trade_contract_size if si else 1.0
         self.entry_lines = []
         self._axis_tags = []   # 右侧价格轴上的保本价彩色标签
-        self._gz_tags = []     # 博弈区在价格轴上的标签
-        self._gz_bands = []    # 博弈区的半透明带（多个）
-        self._gz_key = None
         self.arrow_items = []
         self.deal_items = []
         self.separator_lines = []
@@ -1214,8 +1104,6 @@ class ChartWindow(QMdiSubWindow):
             self._refresh_density_bars()
         if self.width_cb.isChecked():
             self._update_activity_curve()
-        if self.gamezone_cb.isChecked():
-            self._update_game_zone()
 
     def _on_mouse_moved(self, evt):
         pos = evt[0]
@@ -1248,17 +1136,6 @@ class ChartWindow(QMdiSubWindow):
             ymin, ymax = float(ys.min()), float(ys.max())
             pad = (ymax - ymin) * 0.05 or ymax * 0.0005
             vb.setYRange(ymin - pad, ymax + pad, padding=0.02)
-
-    def _game_zone_prices(self):
-        """博弈区用：当天（最新 tick 所在服务器日期）的全部 mid 价。"""
-        try:
-            if self.times_msc is None or self.prices is None or len(self.times_msc) == 0:
-                return None
-            last_ms = int(self.times_msc[-1])
-            day_start = (last_ms // 86_400_000) * 86_400_000
-            return self.prices[self.times_msc >= day_start]
-        except Exception:
-            return None
 
     def _on_range_changed(self):
         if self.times_msc is None or len(self.times_msc) == 0 or self._backfilling:
@@ -1334,8 +1211,8 @@ class ChartWindow(QMdiSubWindow):
                 pass
         self._update_axis_tags()
 
-    def _add_axis_tag(self, text, color, value, store=None):
-        """在右侧价格轴上挂彩色标签（贴住价格轴，随缩放/拖动跟价）。"""
+    def _add_axis_tag(self, text, color, value):
+        """在右侧价格轴上挂彩色保本价标签（贴住价格轴，随缩放/拖动跟价）。"""
         vp = self.plot.viewport()
         tag = QLabel(text, vp)
         tag.setStyleSheet(
@@ -1344,11 +1221,11 @@ class ChartWindow(QMdiSubWindow):
         tag.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         tag.show()
         tag.raise_()
-        (store if store is not None else self._axis_tags).append((tag, float(value)))
+        self._axis_tags.append((tag, float(value)))
         self._update_axis_tags()
 
     def _update_axis_tags(self):
-        for tag, val in list(getattr(self, "_axis_tags", ())) + list(getattr(self, "_gz_tags", ())):
+        for tag, val in getattr(self, "_axis_tags", ()):
             try:
                 vb = self.plot.getPlotItem().vb
                 sp = vb.mapViewToScene(QPointF(0.0, float(val)))
@@ -1360,78 +1237,6 @@ class ChartWindow(QMdiSubWindow):
                 tag.setGeometry(int(x), y, w, h)
             except Exception:
                 pass
-
-    # ---------- 博弈区（当天全部 tick 的价位频率带） ----------
-    def _toggle_game_zone(self, enabled):
-        if enabled:
-            self._gz_last_calc = 0.0
-            self._update_game_zone()
-        else:
-            self._clear_game_zone()
-
-    def _clear_game_zone(self):
-        for band in getattr(self, "_gz_bands", ()) or ():
-            try:
-                self.plot.removeItem(band)
-            except Exception:
-                pass
-        self._gz_bands = []
-        for tag, _v in getattr(self, "_gz_tags", ()):
-            try:
-                tag.setParent(None)
-                tag.deleteLater()
-            except Exception:
-                pass
-        self._gz_tags = []
-        self._gz_key = None
-
-    def _update_game_zone(self):
-        if not self.gamezone_cb.isChecked():
-            return
-        now = time.time()
-        if now - getattr(self, "_gz_last_calc", 0.0) < 2.0:
-            return   # 2 秒内不重复算（zigzag 是逐 tick 循环）
-        self._gz_last_calc = now
-        try:
-            zones = compute_game_zones(self._game_zone_prices())
-        except Exception:
-            zones = []
-        if not zones:
-            self._clear_game_zone()
-            return
-        key = tuple((round(z["lo"], 6), round(z["hi"], 6)) for z in zones)
-        if key == getattr(self, "_gz_key", None) and getattr(self, "_gz_bands", None):
-            return
-        self._clear_game_zone()
-        for z in zones:
-            strength = float(z.get("strength", 0.0))
-            alpha = int(min(110, max(32, 32 + strength * 78)))   # 影响力越大颜色越浓
-            band = pg.LinearRegionItem(values=(z["lo"], z["hi"]), orientation="horizontal",
-                                       brush=pg.mkBrush(255, 193, 7, alpha), pen=pg.mkPen(None),
-                                       movable=False)
-            band.setZValue(0.6)
-            try:
-                for b in band.boundaries:
-                    b.setPen(pg.mkPen("#ffca28", width=1, style=Qt.DashLine))
-            except Exception:
-                pass
-            self.plot.addItem(band, ignoreBounds=True)
-            self._gz_bands.append(band)
-            text = f"博弈区{z['rank']} {z['lo']:.1f}~{z['hi']:.1f}"
-            self._add_axis_tag(text, "#ffca28", (z["lo"] + z["hi"]) / 2.0, store=self._gz_tags)
-        self._gz_key = key
-        try:
-            msg = "博弈区: " + " | ".join(
-                f"{z['rank']}. {z['lo']:.2f}~{z['hi']:.2f} 触{z.get('touches', 0)}次/活跃{z.get('ticks', 0)}"
-                for z in zones)
-            if hasattr(self, "_msg"):
-                self._msg(msg)
-            else:
-                mw = getattr(self, "_mainwin", None)
-                if mw is not None:
-                    mw.statusBar().showMessage(msg, 5000)
-        except Exception:
-            pass
 
     def _flush_density(self):
         self._density_pending = False
@@ -1981,10 +1786,6 @@ class ReplayChartWindow(QMdiSubWindow):
         self.width_cb = QCheckBox("活跃度线宽")
         self.width_cb.toggled.connect(self._toggle_activity_width)
         strip_lay.addWidget(self.width_cb)
-        self.gamezone_cb = QCheckBox("博弈区")
-        self.gamezone_cb.toggled.connect(self._toggle_game_zone)
-        self.gamezone_cb.setToolTip("按当天全部 tick 的价位频率：围绕最密集价位（POC）、频率 ≥ 全日平均×1.5 的连续价位带")
-        strip_lay.addWidget(self.gamezone_cb)
         strip_lay.addStretch(1)
         container_lay.addWidget(strip)
         container_lay.addWidget(self.plot)
@@ -2029,9 +1830,6 @@ class ReplayChartWindow(QMdiSubWindow):
         self.plot.customContextMenuRequested.connect(self._show_context_menu)
         self.pos_lines = []
         self._axis_tags = []   # 右侧价格轴上的保本价彩色标签
-        self._gz_tags = []     # 博弈区在价格轴上的标签
-        self._gz_bands = []    # 博弈区的半透明带（多个）
-        self._gz_key = None
         self.arrow_items = []
         self._marker_signature = None
         self._density_bars = None
@@ -2094,8 +1892,8 @@ class ReplayChartWindow(QMdiSubWindow):
                 pass
         self._update_axis_tags()
 
-    def _add_axis_tag(self, text, color, value, store=None):
-        """在右侧价格轴上挂彩色标签（贴住价格轴，随缩放/拖动跟价）。"""
+    def _add_axis_tag(self, text, color, value):
+        """在右侧价格轴上挂彩色保本价标签（贴住价格轴，随缩放/拖动跟价）。"""
         vp = self.plot.viewport()
         tag = QLabel(text, vp)
         tag.setStyleSheet(
@@ -2104,11 +1902,11 @@ class ReplayChartWindow(QMdiSubWindow):
         tag.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         tag.show()
         tag.raise_()
-        (store if store is not None else self._axis_tags).append((tag, float(value)))
+        self._axis_tags.append((tag, float(value)))
         self._update_axis_tags()
 
     def _update_axis_tags(self):
-        for tag, val in list(getattr(self, "_axis_tags", ())) + list(getattr(self, "_gz_tags", ())):
+        for tag, val in getattr(self, "_axis_tags", ()):
             try:
                 vb = self.plot.getPlotItem().vb
                 sp = vb.mapViewToScene(QPointF(0.0, float(val)))
@@ -2120,78 +1918,6 @@ class ReplayChartWindow(QMdiSubWindow):
                 tag.setGeometry(int(x), y, w, h)
             except Exception:
                 pass
-
-    # ---------- 博弈区（当天全部 tick 的价位频率带） ----------
-    def _toggle_game_zone(self, enabled):
-        if enabled:
-            self._gz_last_calc = 0.0
-            self._update_game_zone()
-        else:
-            self._clear_game_zone()
-
-    def _clear_game_zone(self):
-        for band in getattr(self, "_gz_bands", ()) or ():
-            try:
-                self.plot.removeItem(band)
-            except Exception:
-                pass
-        self._gz_bands = []
-        for tag, _v in getattr(self, "_gz_tags", ()):
-            try:
-                tag.setParent(None)
-                tag.deleteLater()
-            except Exception:
-                pass
-        self._gz_tags = []
-        self._gz_key = None
-
-    def _update_game_zone(self):
-        if not self.gamezone_cb.isChecked():
-            return
-        now = time.time()
-        if now - getattr(self, "_gz_last_calc", 0.0) < 2.0:
-            return   # 2 秒内不重复算（zigzag 是逐 tick 循环）
-        self._gz_last_calc = now
-        try:
-            zones = compute_game_zones(self._game_zone_prices())
-        except Exception:
-            zones = []
-        if not zones:
-            self._clear_game_zone()
-            return
-        key = tuple((round(z["lo"], 6), round(z["hi"], 6)) for z in zones)
-        if key == getattr(self, "_gz_key", None) and getattr(self, "_gz_bands", None):
-            return
-        self._clear_game_zone()
-        for z in zones:
-            strength = float(z.get("strength", 0.0))
-            alpha = int(min(110, max(32, 32 + strength * 78)))   # 影响力越大颜色越浓
-            band = pg.LinearRegionItem(values=(z["lo"], z["hi"]), orientation="horizontal",
-                                       brush=pg.mkBrush(255, 193, 7, alpha), pen=pg.mkPen(None),
-                                       movable=False)
-            band.setZValue(0.6)
-            try:
-                for b in band.boundaries:
-                    b.setPen(pg.mkPen("#ffca28", width=1, style=Qt.DashLine))
-            except Exception:
-                pass
-            self.plot.addItem(band, ignoreBounds=True)
-            self._gz_bands.append(band)
-            text = f"博弈区{z['rank']} {z['lo']:.1f}~{z['hi']:.1f}"
-            self._add_axis_tag(text, "#ffca28", (z["lo"] + z["hi"]) / 2.0, store=self._gz_tags)
-        self._gz_key = key
-        try:
-            msg = "博弈区: " + " | ".join(
-                f"{z['rank']}. {z['lo']:.2f}~{z['hi']:.2f} 触{z.get('touches', 0)}次/活跃{z.get('ticks', 0)}"
-                for z in zones)
-            if hasattr(self, "_msg"):
-                self._msg(msg)
-            else:
-                mw = getattr(self, "_mainwin", None)
-                if mw is not None:
-                    mw.statusBar().showMessage(msg, 5000)
-        except Exception:
-            pass
 
     def _flush_density(self):
         self._density_pending = False
@@ -2459,15 +2185,6 @@ class ReplayChartWindow(QMdiSubWindow):
             self._marker_signature = None
             QTimer.singleShot(0, self.refresh)
 
-    def _game_zone_prices(self):
-        """回放：只用已经回放到的 tick（不偷看未来）。"""
-        try:
-            if self.full_y is None or self.engine.n == 0:
-                return None
-            return self.full_y[: self.engine.idx + 1]
-        except Exception:
-            return None
-
     def _marker_sig(self, acc):
         sig = []
         for p in acc.positions:
@@ -2501,8 +2218,6 @@ class ReplayChartWindow(QMdiSubWindow):
             self._refresh_density_bars()   # 活跃度也只画到当前回放位置
         if self.width_cb.isChecked():
             self._update_activity_curve()   # 线宽活跃度同样只到当前回放位置
-        if self.gamezone_cb.isChecked():
-            self._update_game_zone()
         self.plot.setTitle(f"{eng.symbol} 回放  {idx + 1}/{eng.n} tick  价格 {mid:.2f}   买 {bid:.2f} / 卖 {ask:.2f}")
 
     def _rebuild_markers(self, acc):
