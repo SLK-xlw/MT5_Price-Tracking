@@ -641,54 +641,69 @@ def compute_density(times_sec):
 
 GAME_ZONE_THRESHOLD = 1.5   # 价位 tick 频率 ≥ 全日均值 × 1.5 视为「博弈激烈」
 GAME_ZONE_MAX_BINS = 100
+GAME_ZONE_MIN_SHARE = 0.015   # 占当日总频率 < 1.5% 的碎带不画
+GAME_ZONE_MAX_ZONES = 6       # 最多画几个博弈区
 
 
-def compute_game_zone(prices, threshold=None, max_bins=None):
-    """「博弈区」：当天全部 tick 按价位统计频率（频率 = 影响力）→ 找最密集价位带。
+def compute_game_zones(prices, threshold=None, max_bins=None, min_share=None, max_zones=None):
+    """「博弈区」（多个）：当天全部 tick 按价位统计频率，找所有显著的高频价位带。
 
-    1. 当天全部 tick 的 mid 价按价位分箱 → 每箱 tick 数（频率）；
-    2. 取全箱频率均值，以「≥ 均值 × GAME_ZONE_THRESHOLD」为激烈；
-    3. 从最密集箱（POC）向上下扩展，把连续 ≥ 阈值的价位带连成一片 → 上下沿价。
-    这样只圈出「频率显著高于平均」的集中带（不会整天都在带里）。
-    返回 dict(lo, hi, poc, coverage, n)；数据不足返回 None。
+    1. 当天全部 tick 的 mid 价按价位分箱 → 每箱 tick 数（频率 = 影响力）；
+    2. 以「≥ 全箱频率均值 × GAME_ZONE_THRESHOLD」为激烈；
+    3. 把**每一段连续的**激烈箱连成一片 → 一个博弈区（可以有多个，被低频率价位隔开）；
+    4. 去掉占比 < GAME_ZONE_MIN_SHARE 的碎带，按影响力（占当日频率比例）从大到小排序、最多 max_zones 个。
+    返回 list[dict(lo, hi, poc, coverage, rank, n)]，按影响力大到小；数据不足返回 []。
     """
     if threshold is None:
         threshold = GAME_ZONE_THRESHOLD
     if max_bins is None:
         max_bins = GAME_ZONE_MAX_BINS
+    if min_share is None:
+        min_share = GAME_ZONE_MIN_SHARE
+    if max_zones is None:
+        max_zones = GAME_ZONE_MAX_ZONES
     if prices is None or len(prices) < 20:
-        return None
+        return []
     p = np.asarray(prices, dtype=float)
     p = p[np.isfinite(p)]
     if len(p) < 20:
-        return None
+        return []
     pmin = float(np.min(p))
     pmax = float(np.max(p))
     if pmax <= pmin:
-        return None
+        return []
     nb = int(min(max_bins, max(12, int(np.sqrt(len(p))))))
     counts, edges = np.histogram(p, bins=nb, range=(pmin, pmax))
     total = float(counts.sum())
     mean = total / nb if nb else 0.0
     if total <= 0 or mean <= 0:
-        return None
+        return []
     above = counts >= mean * threshold
-    poc = int(np.argmax(counts))
-    above[poc] = True
-    li = poc
-    while li - 1 >= 0 and above[li - 1]:
-        li -= 1
-    ri = poc
-    while ri + 1 < nb and above[ri + 1]:
-        ri += 1
-    zone_total = float(counts[li:ri + 1].sum())
-    return {
-        "lo": float(edges[li]),
-        "hi": float(edges[ri + 1]),
-        "poc": float((edges[poc] + edges[poc + 1]) / 2.0),
-        "coverage": zone_total / total,
-        "n": int(len(p)),
-    }
+    zones = []
+    i = 0
+    while i < nb:
+        if not above[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < nb and above[j + 1]:
+            j += 1
+        share = float(counts[i:j + 1].sum()) / total
+        if share >= min_share:
+            pk = i + int(np.argmax(counts[i:j + 1]))
+            zones.append({
+                "lo": float(edges[i]),
+                "hi": float(edges[j + 1]),
+                "poc": float((edges[pk] + edges[pk + 1]) / 2.0),
+                "coverage": share,
+                "n": int(len(p)),
+            })
+        i = j + 1
+    zones.sort(key=lambda z: z["coverage"], reverse=True)
+    zones = zones[:max_zones]
+    for k, z in enumerate(zones):
+        z["rank"] = k + 1
+    return zones
 
 
 class ActivityCurveItem(pg.GraphicsObject):
@@ -1060,8 +1075,8 @@ class ChartWindow(QMdiSubWindow):
         self.contract_size = si.trade_contract_size if si else 1.0
         self.entry_lines = []
         self._axis_tags = []   # 右侧价格轴上的保本价彩色标签
-        self._gz_tags = []     # 博弈区上下沿在价格轴上的标签
-        self._gz_band = None
+        self._gz_tags = []     # 博弈区在价格轴上的标签
+        self._gz_bands = []    # 博弈区的半透明带（多个）
         self._gz_key = None
         self.arrow_items = []
         self.deal_items = []
@@ -1318,13 +1333,12 @@ class ChartWindow(QMdiSubWindow):
             self._clear_game_zone()
 
     def _clear_game_zone(self):
-        band = getattr(self, "_gz_band", None)
-        if band is not None:
+        for band in getattr(self, "_gz_bands", ()) or ():
             try:
                 self.plot.removeItem(band)
             except Exception:
                 pass
-            self._gz_band = None
+        self._gz_bands = []
         for tag, _v in getattr(self, "_gz_tags", ()):
             try:
                 tag.setParent(None)
@@ -1338,32 +1352,36 @@ class ChartWindow(QMdiSubWindow):
         if not self.gamezone_cb.isChecked():
             return
         try:
-            z = compute_game_zone(self._game_zone_prices())
+            zones = compute_game_zones(self._game_zone_prices())
         except Exception:
-            z = None
-        if z is None:
+            zones = []
+        if not zones:
             self._clear_game_zone()
             return
-        key = (round(z["lo"], 6), round(z["hi"], 6))
-        if key == getattr(self, "_gz_key", None) and getattr(self, "_gz_band", None) is not None:
+        key = tuple((round(z["lo"], 6), round(z["hi"], 6)) for z in zones)
+        if key == getattr(self, "_gz_key", None) and getattr(self, "_gz_bands", None):
             return
         self._clear_game_zone()
-        band = pg.LinearRegionItem(values=(z["lo"], z["hi"]), orientation="horizontal",
-                                   brush=pg.mkBrush(255, 193, 7, 45), pen=pg.mkPen(None),
-                                   movable=False)
-        band.setZValue(0.6)
-        try:
-            for b in band.boundaries:
-                b.setPen(pg.mkPen("#ffca28", width=1, style=Qt.DashLine))
-        except Exception:
-            pass
-        self.plot.addItem(band, ignoreBounds=True)
-        self._gz_band = band
+        for z in zones:
+            share = float(z.get("coverage", 0.0))
+            alpha = int(min(110, max(35, 30 + share * 450)))   # 影响力越大颜色越浓
+            band = pg.LinearRegionItem(values=(z["lo"], z["hi"]), orientation="horizontal",
+                                       brush=pg.mkBrush(255, 193, 7, alpha), pen=pg.mkPen(None),
+                                       movable=False)
+            band.setZValue(0.6)
+            try:
+                for b in band.boundaries:
+                    b.setPen(pg.mkPen("#ffca28", width=1, style=Qt.DashLine))
+            except Exception:
+                pass
+            self.plot.addItem(band, ignoreBounds=True)
+            self._gz_bands.append(band)
+            text = f"博弈区{z['rank']} {z['lo']:.2f}~{z['hi']:.2f}"
+            self._add_axis_tag(text, "#ffca28", (z["lo"] + z["hi"]) / 2.0, store=self._gz_tags)
         self._gz_key = key
-        self._add_axis_tag(f"博弈区 {z['hi']:.2f}", "#ffca28", z["hi"], store=self._gz_tags)
-        self._add_axis_tag(f"博弈区 {z['lo']:.2f}", "#ffca28", z["lo"], store=self._gz_tags)
         try:
-            msg = f"博弈区 {z['lo']:.2f} ~ {z['hi']:.2f}（占当日频率 {z['coverage'] * 100:.0f}%）"
+            msg = "博弈区: " + " | ".join(
+                f"{z['rank']}. {z['lo']:.2f}~{z['hi']:.2f} ({z['coverage'] * 100:.0f}%)" for z in zones)
             if hasattr(self, "_msg"):
                 self._msg(msg)
             else:
@@ -1969,8 +1987,8 @@ class ReplayChartWindow(QMdiSubWindow):
         self.plot.customContextMenuRequested.connect(self._show_context_menu)
         self.pos_lines = []
         self._axis_tags = []   # 右侧价格轴上的保本价彩色标签
-        self._gz_tags = []     # 博弈区上下沿在价格轴上的标签
-        self._gz_band = None
+        self._gz_tags = []     # 博弈区在价格轴上的标签
+        self._gz_bands = []    # 博弈区的半透明带（多个）
         self._gz_key = None
         self.arrow_items = []
         self._marker_signature = None
@@ -2069,13 +2087,12 @@ class ReplayChartWindow(QMdiSubWindow):
             self._clear_game_zone()
 
     def _clear_game_zone(self):
-        band = getattr(self, "_gz_band", None)
-        if band is not None:
+        for band in getattr(self, "_gz_bands", ()) or ():
             try:
                 self.plot.removeItem(band)
             except Exception:
                 pass
-            self._gz_band = None
+        self._gz_bands = []
         for tag, _v in getattr(self, "_gz_tags", ()):
             try:
                 tag.setParent(None)
@@ -2089,32 +2106,36 @@ class ReplayChartWindow(QMdiSubWindow):
         if not self.gamezone_cb.isChecked():
             return
         try:
-            z = compute_game_zone(self._game_zone_prices())
+            zones = compute_game_zones(self._game_zone_prices())
         except Exception:
-            z = None
-        if z is None:
+            zones = []
+        if not zones:
             self._clear_game_zone()
             return
-        key = (round(z["lo"], 6), round(z["hi"], 6))
-        if key == getattr(self, "_gz_key", None) and getattr(self, "_gz_band", None) is not None:
+        key = tuple((round(z["lo"], 6), round(z["hi"], 6)) for z in zones)
+        if key == getattr(self, "_gz_key", None) and getattr(self, "_gz_bands", None):
             return
         self._clear_game_zone()
-        band = pg.LinearRegionItem(values=(z["lo"], z["hi"]), orientation="horizontal",
-                                   brush=pg.mkBrush(255, 193, 7, 45), pen=pg.mkPen(None),
-                                   movable=False)
-        band.setZValue(0.6)
-        try:
-            for b in band.boundaries:
-                b.setPen(pg.mkPen("#ffca28", width=1, style=Qt.DashLine))
-        except Exception:
-            pass
-        self.plot.addItem(band, ignoreBounds=True)
-        self._gz_band = band
+        for z in zones:
+            share = float(z.get("coverage", 0.0))
+            alpha = int(min(110, max(35, 30 + share * 450)))   # 影响力越大颜色越浓
+            band = pg.LinearRegionItem(values=(z["lo"], z["hi"]), orientation="horizontal",
+                                       brush=pg.mkBrush(255, 193, 7, alpha), pen=pg.mkPen(None),
+                                       movable=False)
+            band.setZValue(0.6)
+            try:
+                for b in band.boundaries:
+                    b.setPen(pg.mkPen("#ffca28", width=1, style=Qt.DashLine))
+            except Exception:
+                pass
+            self.plot.addItem(band, ignoreBounds=True)
+            self._gz_bands.append(band)
+            text = f"博弈区{z['rank']} {z['lo']:.2f}~{z['hi']:.2f}"
+            self._add_axis_tag(text, "#ffca28", (z["lo"] + z["hi"]) / 2.0, store=self._gz_tags)
         self._gz_key = key
-        self._add_axis_tag(f"博弈区 {z['hi']:.2f}", "#ffca28", z["hi"], store=self._gz_tags)
-        self._add_axis_tag(f"博弈区 {z['lo']:.2f}", "#ffca28", z["lo"], store=self._gz_tags)
         try:
-            msg = f"博弈区 {z['lo']:.2f} ~ {z['hi']:.2f}（占当日频率 {z['coverage'] * 100:.0f}%）"
+            msg = "博弈区: " + " | ".join(
+                f"{z['rank']}. {z['lo']:.2f}~{z['hi']:.2f} ({z['coverage'] * 100:.0f}%)" for z in zones)
             if hasattr(self, "_msg"):
                 self._msg(msg)
             else:
