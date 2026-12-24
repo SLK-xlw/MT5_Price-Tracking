@@ -639,27 +639,56 @@ def compute_density(times_sec):
     return centers, norm, 5.0
 
 
-GAME_ZONE_THRESHOLD = 1.5   # 价位 tick 频率 ≥ 全日均值 × 1.5 视为「博弈激烈」
+GAME_ZONE_SWING_FRAC = 0.05   # zigzag 波段反转阈值 = 当日价格幅度 × 5%
+GAME_ZONE_TOUCH_MIN = 2       # 至少被波段拐点试探/触碰 2 次才算「多次博弈」
 GAME_ZONE_MAX_BINS = 100
-GAME_ZONE_MIN_SHARE = 0.015   # 占当日总频率 < 1.5% 的碎带不画
-GAME_ZONE_MAX_ZONES = 6       # 最多画几个博弈区
+GAME_ZONE_MAX_ZONES = 10       # 最多画几个博弈区
 
 
-def compute_game_zones(prices, threshold=None, max_bins=None, min_share=None, max_zones=None):
-    """「博弈区」（多个）：当天全部 tick 按价位统计频率，找所有显著的高频价位带。
+def _zigzag_swings(prices, delta):
+    """zigzag 波段拐点：从极值反转 ≥ delta 就记下一个拐点（不按时间，按实际走势）。"""
+    if prices is None or len(prices) == 0:
+        return []
+    out = []
+    ext = float(prices[0])
+    d = 1
+    for x in prices[1:]:
+        x = float(x)
+        if d >= 0:
+            if x > ext:
+                ext = x
+            elif ext - x >= delta:
+                out.append(ext)
+                d = -1
+                ext = x
+        else:
+            if x < ext:
+                ext = x
+            elif x - ext >= delta:
+                out.append(ext)
+                d = 1
+                ext = x
+    out.append(ext)
+    return out
 
-    1. 当天全部 tick 的 mid 价按价位分箱 → 每箱 tick 数（频率 = 影响力）；
-    2. 以「≥ 全箱频率均值 × GAME_ZONE_THRESHOLD」为激烈；
-    3. 把**每一段连续的**激烈箱连成一片 → 一个博弈区（可以有多个，被低频率价位隔开）；
-    4. 去掉占比 < GAME_ZONE_MIN_SHARE 的碎带，按影响力（占当日频率比例）从大到小排序、最多 max_zones 个。
-    返回 list[dict(lo, hi, poc, coverage, rank, n)]，按影响力大到小；数据不足返回 []。
+
+def compute_game_zones(prices, swing_frac=None, touch_min=None, max_bins=None, max_zones=None):
+    """「微观博弈区」（多个）：当天全部 tick，按「波段拐点被试探次数 × 该价位活跃度」联合加权。
+
+    1. 当天全部 tick 的 mid 做 zigzag 波段（反转 ≥ 当日价格幅度 × GAME_ZONE_SWING_FRAC）→
+       每个拐点 = 该价位被试探一次（不按时间，按实际走势的转折）；
+    2. 拐点按价位分箱 → 每箱的「试探次数」（频率）；
+       同时统计每箱的 tick 数（活跃度）；
+    3. 只保留被试 ≥ GAME_ZONE_TOUCH_MIN 次的价位箱；相邻的箱连成一片 → 一个博弈区（多条、窄带）；
+    4. 影响力 = 试探次数 × tick 数（活跃度 × 频率 联合加权），从大到小排序、最多 max_zones 个。
+    返回 list[dict(lo, hi, touches, ticks, score, strength, rank, n)]，数据不足返回 []。
     """
-    if threshold is None:
-        threshold = GAME_ZONE_THRESHOLD
+    if swing_frac is None:
+        swing_frac = GAME_ZONE_SWING_FRAC
+    if touch_min is None:
+        touch_min = GAME_ZONE_TOUCH_MIN
     if max_bins is None:
         max_bins = GAME_ZONE_MAX_BINS
-    if min_share is None:
-        min_share = GAME_ZONE_MIN_SHARE
     if max_zones is None:
         max_zones = GAME_ZONE_MAX_ZONES
     if prices is None or len(prices) < 20:
@@ -672,13 +701,16 @@ def compute_game_zones(prices, threshold=None, max_bins=None, min_share=None, ma
     pmax = float(np.max(p))
     if pmax <= pmin:
         return []
-    nb = int(min(max_bins, max(12, int(np.sqrt(len(p))))))
-    counts, edges = np.histogram(p, bins=nb, range=(pmin, pmax))
-    total = float(counts.sum())
-    mean = total / nb if nb else 0.0
-    if total <= 0 or mean <= 0:
+    delta = (pmax - pmin) * swing_frac
+    if delta <= 0:
         return []
-    above = counts >= mean * threshold
+    swings = _zigzag_swings(p, delta)
+    if len(swings) < 2:
+        return []
+    nb = int(min(max_bins, max(12, int(np.sqrt(len(p))))))
+    touches, edges = np.histogram(np.asarray(swings, dtype=float), bins=nb, range=(pmin, pmax))
+    ticks, _ = np.histogram(p, bins=nb, range=(pmin, pmax))
+    above = touches >= touch_min
     zones = []
     i = 0
     while i < nb:
@@ -688,21 +720,25 @@ def compute_game_zones(prices, threshold=None, max_bins=None, min_share=None, ma
         j = i
         while j + 1 < nb and above[j + 1]:
             j += 1
-        share = float(counts[i:j + 1].sum()) / total
-        if share >= min_share:
-            pk = i + int(np.argmax(counts[i:j + 1]))
-            zones.append({
-                "lo": float(edges[i]),
-                "hi": float(edges[j + 1]),
-                "poc": float((edges[pk] + edges[pk + 1]) / 2.0),
-                "coverage": share,
-                "n": int(len(p)),
-            })
+        nt = int(touches[i:j + 1].sum())
+        nk = int(ticks[i:j + 1].sum())
+        zones.append({
+            "lo": float(edges[i]),
+            "hi": float(edges[j + 1]),
+            "touches": nt,
+            "ticks": nk,
+            "score": float(nt) * float(nk),
+            "n": int(len(p)),
+        })
         i = j + 1
-    zones.sort(key=lambda z: z["coverage"], reverse=True)
+    if not zones:
+        return []
+    zones.sort(key=lambda z: z["score"], reverse=True)
     zones = zones[:max_zones]
+    mx = zones[0]["score"] or 1.0
     for k, z in enumerate(zones):
         z["rank"] = k + 1
+        z["strength"] = z["score"] / mx
     return zones
 
 
@@ -1328,6 +1364,7 @@ class ChartWindow(QMdiSubWindow):
     # ---------- 博弈区（当天全部 tick 的价位频率带） ----------
     def _toggle_game_zone(self, enabled):
         if enabled:
+            self._gz_last_calc = 0.0
             self._update_game_zone()
         else:
             self._clear_game_zone()
@@ -1351,6 +1388,10 @@ class ChartWindow(QMdiSubWindow):
     def _update_game_zone(self):
         if not self.gamezone_cb.isChecked():
             return
+        now = time.time()
+        if now - getattr(self, "_gz_last_calc", 0.0) < 2.0:
+            return   # 2 秒内不重复算（zigzag 是逐 tick 循环）
+        self._gz_last_calc = now
         try:
             zones = compute_game_zones(self._game_zone_prices())
         except Exception:
@@ -1363,8 +1404,8 @@ class ChartWindow(QMdiSubWindow):
             return
         self._clear_game_zone()
         for z in zones:
-            share = float(z.get("coverage", 0.0))
-            alpha = int(min(110, max(35, 30 + share * 450)))   # 影响力越大颜色越浓
+            strength = float(z.get("strength", 0.0))
+            alpha = int(min(110, max(32, 32 + strength * 78)))   # 影响力越大颜色越浓
             band = pg.LinearRegionItem(values=(z["lo"], z["hi"]), orientation="horizontal",
                                        brush=pg.mkBrush(255, 193, 7, alpha), pen=pg.mkPen(None),
                                        movable=False)
@@ -1376,12 +1417,13 @@ class ChartWindow(QMdiSubWindow):
                 pass
             self.plot.addItem(band, ignoreBounds=True)
             self._gz_bands.append(band)
-            text = f"博弈区{z['rank']} {z['lo']:.2f}~{z['hi']:.2f}"
+            text = f"博弈区{z['rank']} {z['lo']:.1f}~{z['hi']:.1f}"
             self._add_axis_tag(text, "#ffca28", (z["lo"] + z["hi"]) / 2.0, store=self._gz_tags)
         self._gz_key = key
         try:
             msg = "博弈区: " + " | ".join(
-                f"{z['rank']}. {z['lo']:.2f}~{z['hi']:.2f} ({z['coverage'] * 100:.0f}%)" for z in zones)
+                f"{z['rank']}. {z['lo']:.2f}~{z['hi']:.2f} 触{z.get('touches', 0)}次/活跃{z.get('ticks', 0)}"
+                for z in zones)
             if hasattr(self, "_msg"):
                 self._msg(msg)
             else:
@@ -2082,6 +2124,7 @@ class ReplayChartWindow(QMdiSubWindow):
     # ---------- 博弈区（当天全部 tick 的价位频率带） ----------
     def _toggle_game_zone(self, enabled):
         if enabled:
+            self._gz_last_calc = 0.0
             self._update_game_zone()
         else:
             self._clear_game_zone()
@@ -2105,6 +2148,10 @@ class ReplayChartWindow(QMdiSubWindow):
     def _update_game_zone(self):
         if not self.gamezone_cb.isChecked():
             return
+        now = time.time()
+        if now - getattr(self, "_gz_last_calc", 0.0) < 2.0:
+            return   # 2 秒内不重复算（zigzag 是逐 tick 循环）
+        self._gz_last_calc = now
         try:
             zones = compute_game_zones(self._game_zone_prices())
         except Exception:
@@ -2117,8 +2164,8 @@ class ReplayChartWindow(QMdiSubWindow):
             return
         self._clear_game_zone()
         for z in zones:
-            share = float(z.get("coverage", 0.0))
-            alpha = int(min(110, max(35, 30 + share * 450)))   # 影响力越大颜色越浓
+            strength = float(z.get("strength", 0.0))
+            alpha = int(min(110, max(32, 32 + strength * 78)))   # 影响力越大颜色越浓
             band = pg.LinearRegionItem(values=(z["lo"], z["hi"]), orientation="horizontal",
                                        brush=pg.mkBrush(255, 193, 7, alpha), pen=pg.mkPen(None),
                                        movable=False)
@@ -2130,12 +2177,13 @@ class ReplayChartWindow(QMdiSubWindow):
                 pass
             self.plot.addItem(band, ignoreBounds=True)
             self._gz_bands.append(band)
-            text = f"博弈区{z['rank']} {z['lo']:.2f}~{z['hi']:.2f}"
+            text = f"博弈区{z['rank']} {z['lo']:.1f}~{z['hi']:.1f}"
             self._add_axis_tag(text, "#ffca28", (z["lo"] + z["hi"]) / 2.0, store=self._gz_tags)
         self._gz_key = key
         try:
             msg = "博弈区: " + " | ".join(
-                f"{z['rank']}. {z['lo']:.2f}~{z['hi']:.2f} ({z['coverage'] * 100:.0f}%)" for z in zones)
+                f"{z['rank']}. {z['lo']:.2f}~{z['hi']:.2f} 触{z.get('touches', 0)}次/活跃{z.get('ticks', 0)}"
+                for z in zones)
             if hasattr(self, "_msg"):
                 self._msg(msg)
             else:
