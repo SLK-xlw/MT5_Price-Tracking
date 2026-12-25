@@ -1824,7 +1824,7 @@ class ReplayChartWindow(QMdiSubWindow):
         )
         self.mask.setZValue(1)
         self.plot.addItem(self.mask, ignoreBounds=True)
-        self.cursor = pg.InfiniteLine(angle=90, pen=pg.mkPen("#ffeb3b", width=1))
+        self.cursor = pg.InfiniteLine(angle=90, pen=pg.mkPen(QColor(255, 235, 59, 102), width=1))   # 回放光标线：透明度降到 40%（削弱 60%）
         self.cursor.setZValue(2)
         self.plot.addItem(self.cursor, ignoreBounds=True)
         # 实时最佳买卖线：买价(bid) 青 / 卖价(ask) 橙
