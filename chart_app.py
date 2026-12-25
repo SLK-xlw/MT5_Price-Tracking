@@ -3449,12 +3449,17 @@ class MainWindow(QMainWindow):
         self.pos_table.setCellWidget(r, 8, btn)
 
     def _fill_account_info_row(self, r, acc):
-        if hasattr(acc, "margin_free"):
+        if hasattr(acc, "margin") and hasattr(acc, "margin_free"):
             text = (f"余额 {acc.balance:.2f}    预付款 {acc.margin:.2f}    "
                     f"可用付款 {acc.margin_free:.2f}    预付款维持率 {acc.margin_level:.0f}%")
         else:
             mid = self.replay_engine.current_mid() if self.replay_engine else 0.0
-            text = f"余额 {acc.balance:.2f}    净值 {acc.equity(mid):.2f}"
+            eq = acc.equity(mid)
+            margin = acc.used_margin(mid)
+            free = eq - margin
+            level = (eq / margin * 100.0) if margin > 0 else 0.0
+            text = (f"余额 {acc.balance:.2f}    净值 {eq:.2f}    预付款 {margin:.2f}    "
+                    f"可用付款 {free:.2f}    预付款维持率 {level:.0f}%")
         item = QTableWidgetItem(text)
         item.setFlags(Qt.NoItemFlags)
         item.setForeground(QColor("#4da6ff"))

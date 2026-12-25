@@ -175,6 +175,30 @@ class PaperAccount:
     def equity(self, mid):
         return self.balance + self.floating(mid)
 
+    # ---------- 预付款（按杠杆估算） ----------
+    def used_margin(self, mid):
+        """预付款 = Σ 手数 × 合约大小 × 现价 / 杠杆（按中间价估算，MT5 的通用公式）。"""
+        try:
+            lev = float(self.leverage)
+        except Exception:
+            lev = 1.0
+        if lev <= 0:
+            lev = 1.0
+        total = 0.0
+        for p in self.positions:
+            price = float(mid) if mid else float(p.price_open)
+            total += float(p.volume) * float(self.contract_size) * price / lev
+        return total
+
+    def margin_free(self, mid):
+        """可用付款 = 净值 − 预付款。"""
+        return self.equity(mid) - self.used_margin(mid)
+
+    def margin_level(self, mid):
+        """预付款维持率(%) = 净值 / 预付款 × 100；无持仓（预付款=0）返回 0。"""
+        m = self.used_margin(mid)
+        return (self.equity(mid) / m * 100.0) if m > 0 else 0.0
+
 
 class ReplayEngine:
     """可回滚的回放引擎。"""
