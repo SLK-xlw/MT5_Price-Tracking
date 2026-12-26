@@ -1527,6 +1527,12 @@ class ChartWindow(QMdiSubWindow):
                     self.last_bid = float(bid[keep][-1])
                     self.last_ask = float(ask[keep][-1])
                     self.redraw()
+                    if getattr(self, "lod_mode", "auto") != "auto":
+                        # 固定 LOD 时 K 线/整段 tick 来自按视野快照的拉取 → 有行情时每秒左右刷新一次
+                        tnow = time.monotonic()
+                        if tnow - getattr(self, "_hist_live_ts", 0.0) > 1.0:
+                            self._hist_live_ts = tnow
+                            self._refresh_hist_view(force=True)
                     try:
                         self.manager.save_ticks(self.symbol, new, overwrite=False)
                     except Exception:
