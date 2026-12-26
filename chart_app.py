@@ -2774,10 +2774,29 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.BottomDockWidgetArea, dock)
         self.tabifyDockWidget(self.replay_dock, dock)
         self.orders_dock.raise_()
+        # 导出文件被重新写（用户在 MT5 里跑 CalendarExport）→ 自动重载，不用手工点刷新
+        self._cal_file_mtime = None
+        self.calendar_timer = QTimer(self)
+        self.calendar_timer.timeout.connect(self._maybe_reload_calendar)
+        self.calendar_timer.start(3000)
 
     def _reload_calendar(self):
+        try:
+            p = calendar_file_path()
+            self._cal_file_mtime = os.path.getmtime(p) if os.path.exists(p) else None
+        except Exception:
+            self._cal_file_mtime = None
         self.calendar_events = load_economic_calendar()
         self._refresh_calendar()
+
+    def _maybe_reload_calendar(self):
+        try:
+            p = calendar_file_path()
+            m = os.path.getmtime(p) if os.path.exists(p) else None
+        except Exception:
+            m = None
+        if m != getattr(self, "_cal_file_mtime", None):
+            self._reload_calendar()
 
     def _fmt_cal_time(self, epoch_ms):
         """服务器时间(当 UTC 读的 epoch) → 按当前时间模式显示 HH:MM。"""
