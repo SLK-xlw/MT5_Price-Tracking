@@ -2830,8 +2830,18 @@ class MainWindow(QMainWindow):
         self.calendar_table = QTableWidget(0, 7)
         self.calendar_table.setHorizontalHeaderLabels(["时间", "货币", "重要度", "事件", "实际", "预测", "前值"])
         hh = self.calendar_table.horizontalHeader()
-        hh.setSectionResizeMode(QHeaderView.ResizeToContents)
-        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        hh.setStretchLastSection(False)
+        hh.setSectionResizeMode(QHeaderView.Interactive)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)   # 事件列：占满剩余宽度
+        # 其余列按内容定宽（时间 00:00、货币 3 位、重要度、实际/预测/前值 如 €-14.013 B）
+        fm = self.calendar_table.fontMetrics()
+        for c, col_w in ((0, fm.horizontalAdvance("00:00") + 24),
+                         (1, fm.horizontalAdvance("CNY") + 20),
+                         (2, fm.horizontalAdvance("重要度") + 24),
+                         (4, fm.horizontalAdvance("€-14.013 B") + 24),
+                         (5, fm.horizontalAdvance("€-14.013 B") + 24),
+                         (6, fm.horizontalAdvance("€-14.013 B") + 24)):
+            self.calendar_table.setColumnWidth(c, col_w)
         self.calendar_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.calendar_table.verticalHeader().setVisible(False)
         self.calendar_table.cellDoubleClicked.connect(self._on_calendar_double_click)
@@ -2938,11 +2948,10 @@ class MainWindow(QMainWindow):
                 row_events[r] = e
             self._cal_day_rows = day_rows
             self._cal_row_events = row_events
-            mode_txt = "GMT+8" if getattr(self, "time_mode", "server") == "local" else "服务器时间 UTC+2"
             if not self.calendar_events:
                 self.calendar_info.setText("无数据 — 请在 MT5 里运行 CalendarExport 脚本（见 README）")
             else:
-                self.calendar_info.setText(f"共 {len(evs)} 条 · 时间: {mode_txt} · 双击事件可打开链接")
+                self.calendar_info.setText("")
             tbl.setUpdatesEnabled(True)
             QTimer.singleShot(0, self._scroll_to_calendar_date)   # 等布局完成后滚到今天
         except Exception:
