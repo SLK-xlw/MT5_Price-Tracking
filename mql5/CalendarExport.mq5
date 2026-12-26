@@ -7,7 +7,7 @@
 #property version   "1.00"
 #property script_show_inputs
 
-input int InpDaysBack    = 30;   // 导出前几天
+input int InpDaysBack    = 180;  // 导出前几天（做波动统计用；可改更大）
 input int InpDaysForward = 14;   // 导出后几天
 
 //+------------------------------------------------------------------+
