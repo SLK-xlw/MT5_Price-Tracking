@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QMenu, QMenuBar, QTableWidget, QTableWidgetItem, QHeaderView,
     QDoubleSpinBox, QTabWidget, QSpinBox, QComboBox, QSlider, QStyleOptionSlider, QStyle, QCheckBox, QDateEdit,
     QGraphicsRectItem, QGraphicsItem, QTabBar, QMessageBox,
-    QDialog, QFormLayout, QDialogButtonBox, QKeySequenceEdit,
+    QDialog, QFormLayout, QDialogButtonBox, QKeySequenceEdit, QFrame,
 )
 import pyqtgraph as pg
 
@@ -3593,12 +3593,22 @@ class MainWindow(QMainWindow):
     # ---------- 历史回放 ----------
     def _build_replay_tab(self):
         w = QWidget()
-        lay = QGridLayout(w)
-        lay.setContentsMargins(6, 6, 6, 6)
-        lay.setHorizontalSpacing(8)
-        lay.setVerticalSpacing(4)
+        root = QHBoxLayout(w)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(14)
 
-        # ---- 第 0 行：数据 + 账户参数 ----
+        # ================= 左列：回放参数（竖排表单） =================
+        left = QVBoxLayout()
+        left.setSpacing(4)
+        left_title = QLabel("回放参数")
+        left_title.setStyleSheet("color: #9e9e9e; font-weight: bold;")
+        left.addWidget(left_title)
+        form = QFormLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(4)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
         self.replay_symbol = QComboBox()
         self.replay_symbol.setMinimumWidth(120)
         self.replay_date = QDateEdit(QDate.currentDate())
@@ -3621,25 +3631,58 @@ class MainWindow(QMainWindow):
         self.replay_latency.setRange(0, 60000)
         self.replay_latency.setFixedWidth(70)
 
-        pairs = [("品种", self.replay_symbol), ("日期", self.replay_date),
-                 ("初始资金", self.replay_capital), ("杠杆", self.replay_leverage),
-                 ("滑点(点)", self.replay_slippage), ("延迟(ms)", self.replay_latency)]
-        col = 0
-        for label, widget in pairs:
-            lay.addWidget(QLabel(label), 0, col)
-            lay.addWidget(widget, 0, col + 1)
-            col += 2
+        form.addRow("品种", self.replay_symbol)
+        form.addRow("日期", self.replay_date)
+        form.addRow("初始资金", self.replay_capital)
+        form.addRow("杠杆", self.replay_leverage)
+        form.addRow("滑点(点)", self.replay_slippage)
+        form.addRow("延迟(ms)", self.replay_latency)
+        left.addLayout(form)
+        left.addStretch(1)
+        root.addLayout(left, 0)
 
-        # ---- 第 1 行：播放控制 ----
+        # 竖分隔线：把「参数」和「播放控制」隔开
+        sep = QFrame()
+        sep.setFrameShape(QFrame.VLine)
+        sep.setStyleSheet("background-color: #333333; border: none;")
+        sep.setFixedWidth(1)
+        root.addWidget(sep)
+
+        # ================= 右列：播放控制 + 进度 =================
+        right = QVBoxLayout()
+        right.setSpacing(4)
+        right_title = QLabel("播放控制")
+        right_title.setStyleSheet("color: #9e9e9e; font-weight: bold;")
+        right.addWidget(right_title)
+
+        # ---- 播放设置：倍速 / 步进 / 提示 ----
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
+        row1.addWidget(QLabel("倍速"))
         self.replay_speed = QComboBox()
         for s in [1, 2, 5, 10, 20, 50, 100, 200, 500]:
             self.replay_speed.addItem(f"{s}x", s)
         self.replay_speed.currentIndexChanged.connect(self._on_speed_changed)
+        row1.addWidget(self.replay_speed)
+        row1.addSpacing(16)
+        row1.addWidget(QLabel("步进"))
         self.replay_step_combo = QComboBox()
         for k in [1, 10, 100, 1000]:
             self.replay_step_combo.addItem(f"{k}", k)
         self.replay_step_combo.setFixedWidth(70)
         self.replay_step_combo.setToolTip("←/→ 单步的 tick 步长")
+        row1.addWidget(self.replay_step_combo)
+        row1.addSpacing(16)
+        hint = QLabel("←/→ 单步 · P 播放/暂停")
+        self.replay_hint = hint
+        hint.setStyleSheet("color: #888888;")
+        row1.addWidget(hint)
+        row1.addStretch(1)
+        right.addLayout(row1)
+
+        # ---- 播放按钮 ----
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
         self.replay_back_btn = QPushButton("◀ 后退")
         self.replay_back_btn.clicked.connect(lambda: self._replay_step(-1))
         self.replay_back_btn.setToolTip("单步后退（键盘 ←）")
@@ -3650,33 +3693,26 @@ class MainWindow(QMainWindow):
         self.replay_fwd_btn.setToolTip("单步前进（键盘 →）")
         self.replay_stop_btn = QPushButton("停止")
         self.replay_stop_btn.clicked.connect(self.stop_replay)
+        row2.addWidget(self.replay_back_btn)
+        row2.addWidget(self.replay_btn)
+        row2.addWidget(self.replay_fwd_btn)
+        row2.addWidget(self.replay_stop_btn)
+        row2.addStretch(1)
+        right.addLayout(row2)
 
-        lay.addWidget(QLabel("倍速"), 1, 0)
-        lay.addWidget(self.replay_speed, 1, 1)
-        lay.addWidget(QLabel("步进"), 1, 2)
-        lay.addWidget(self.replay_step_combo, 1, 3)
-        ctl = QHBoxLayout()
-        ctl.setSpacing(6)
-        ctl.addWidget(self.replay_back_btn)
-        ctl.addWidget(self.replay_btn)
-        ctl.addWidget(self.replay_fwd_btn)
-        ctl.addWidget(self.replay_stop_btn)
-        ctl.addStretch(1)
-        lay.addLayout(ctl, 1, 4, 1, 6)
-        hint = QLabel("←/→ 单步 · P 播放/暂停")
-        self.replay_hint = hint
-        hint.setStyleSheet("color: #888888;")
-        lay.addWidget(hint, 1, 10, 1, 2)
-
-        # ---- 进度条 ----
+        # ---- 进度：全局 / 局部 ----
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(4)
         self.replay_slider = RangeSlider()
         self.replay_slider.setRange(0, 1000)
         self.replay_slider.setFocusPolicy(Qt.NoFocus)   # 避免抢 ←/→ 键（留给单步）
         self.replay_slider.sliderPressed.connect(self._on_slider_pressed)
         self.replay_slider.sliderMoved.connect(self._replay_seek_preview)
         self.replay_slider.sliderReleased.connect(self._replay_seek_commit)
-        lay.addWidget(QLabel("全局"), 2, 0)
-        lay.addWidget(self.replay_slider, 2, 1, 1, 11)
+        grid.addWidget(QLabel("全局"), 0, 0)
+        grid.addWidget(self.replay_slider, 0, 1)
 
         self.replay_local_slider = QSlider(Qt.Horizontal)
         self.replay_local_slider.setRange(0, 1000)
@@ -3684,12 +3720,15 @@ class MainWindow(QMainWindow):
         self.replay_local_slider.sliderPressed.connect(self._on_slider_pressed)
         self.replay_local_slider.sliderMoved.connect(self._replay_local_seek)
         self.replay_local_slider.sliderReleased.connect(self._replay_seek_commit)
-        lay.addWidget(QLabel("局部"), 3, 0)
-        lay.addWidget(self.replay_local_slider, 3, 1, 1, 11)
+        grid.addWidget(QLabel("局部"), 1, 0)
+        grid.addWidget(self.replay_local_slider, 1, 1)
+        grid.setColumnStretch(1, 1)
+        right.addLayout(grid)
 
         self.replay_status = QLabel("未开始")
-        lay.addWidget(self.replay_status, 4, 0, 1, 12)
-        lay.setColumnStretch(11, 1)
+        right.addWidget(self.replay_status)
+        right.addStretch(1)
+        root.addLayout(right, 1)
         return w
 
     def _replay_step(self, direction):
