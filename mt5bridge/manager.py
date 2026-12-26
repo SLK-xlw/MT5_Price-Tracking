@@ -108,12 +108,12 @@ class SymbolManager:
         end = start + timedelta(days=1)
         return self.ticks_range(name, start, end)
 
-    def m1_rates(self, name, start_utc, end_utc):
-        """M1 K 线历史（比 tick 轻得多）：time 同样是「服务器墙钟当 UTC 读」的秒。"""
+    def rates_range(self, name, timeframe, start_utc, end_utc):
+        """K 线历史（timeframe = MetaTrader5.TIMEFRAME_M1/M5/M15…，time 同样是服务器墙钟秒）。"""
         if not self._connected:
             return None
         mt5.symbol_select(name, True)
-        return mt5.copy_rates_range(name, mt5.TIMEFRAME_M1, start_utc, end_utc)
+        return mt5.copy_rates_range(name, timeframe, start_utc, end_utc)
 
     def new_ticks(self, name, last_ms):
         """拉取 last_ms（服务器毫秒时间戳）之后的新 tick（含区间内全部，不漏单）。"""
