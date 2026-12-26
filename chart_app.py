@@ -44,6 +44,8 @@ DEFAULT_VIEW_SECONDS = 3600           # 默认视图：最近 1 小时
 INITIAL_DAYS = 1                      # 打开时先加载最近 1 天（tick，仅当天）
 HIST_LOD_SPANS = (2 * 3600, 8 * 3600, 3 * 86400)   # 历史 LOD：≤2h→tick 价格路径(0)；≤8h→M1(1)；≤3天→M5(2)；否则 M15(3)
 HIST_LOD_TF = {1: 1, 2: 5, 3: 15}                 # MetaTrader5 TIMEFRAME_M1 / M5 / M15
+GAP_MIN_SEC = 1800                                # 空档合并：相邻数据间隔 > 30 分钟 → 视为休市/休盘空档
+GAP_KEEP_SEC = 600                                # 合并后该空档只保留 10 分钟的显示宽度
 EQUITY_WINDOW = 3600                  # 资金曲线副图跟随窗口：最近 1 小时
 LAYOUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chart_layout.json")
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -398,7 +400,69 @@ SHORTCUT_DEFS = [
 
 
 class DragZoomDateAxis(pg.DateAxisItem):
-    """时间轴：左键左右拖动 = 横向缩放（左拉宽/右拉窄）。"""
+    """时间轴：左键左右拖动 = 横向缩放（左拉宽/右拉窄）。
+
+    还支持「时间空档压缩」：x 是压缩后的显示坐标时，用 _ct/_ut 把刻度位置映射回真实时间；
+    _ut_fn 为 None 时行为和原 DateAxisItem 完全一样。
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._ct_fn = None
+        self._ut_fn = None
+
+    def tickValues(self, minVal, maxVal, size):
+        if getattr(self, "_ut_fn", None) is None:
+            return super().tickValues(minVal, maxVal, size)
+        try:
+            rmin = float(self._ut_fn(minVal))
+            rmax = float(self._ut_fn(maxVal))
+            if rmax <= rmin:
+                return super().tickValues(minVal, maxVal, size)
+            density = (rmax - rmin) / max(float(size), 1.0)
+            self.setZoomLevelForDensity(density)
+            vals = self.zoomLevel.tickValues(rmin, rmax, minSpc=self.minSpacing)
+            out = []
+            min_gap = abs(float(maxVal) - float(minVal)) * 0.02
+            for spacing, arr in vals:
+                arr = np.asarray(arr, dtype=np.float64)
+                disp = np.asarray(self._ct_fn(arr), dtype=np.float64)
+                m = (disp >= minVal) & (disp <= maxVal)
+                arr = arr[m]
+                disp = disp[m]
+                if len(disp) > 1 and min_gap > 0:
+                    # 空档压缩后，落在空档里的日期刻度会挤在一起 → 按显示间距贪心去重；
+                    # 同簇里若后面那个是「恢复交易」后的刻度（后一秒斜率≈1）→ 用它替换前一个。
+                    kept_x = [float(disp[0])]
+                    kept_r = [float(arr[0])]
+                    for i in range(1, len(disp)):
+                        v = float(disp[i])
+                        if v - kept_x[-1] >= min_gap:
+                            kept_x.append(v)
+                            kept_r.append(float(arr[i]))
+                        else:
+                            try:
+                                s_now = abs(float(self._ct_fn(np.asarray([arr[i] + 1.0]))[0]) - v - 1.0)
+                                s_prev = abs(float(self._ct_fn(np.asarray([kept_r[-1] + 1.0]))[0]) - kept_x[-1] - 1.0)
+                                if s_now < 0.05 and s_prev >= 0.05:
+                                    kept_x[-1] = v
+                                    kept_r[-1] = float(arr[i])
+                            except Exception:
+                                pass
+                    disp = np.asarray(kept_x, dtype=np.float64)
+                out.append((spacing, disp.tolist()))
+            return out
+        except Exception:
+            return super().tickValues(minVal, maxVal, size)
+
+    def tickStrings(self, values, scale, spacing):
+        if getattr(self, "_ut_fn", None) is None:
+            return super().tickStrings(values, scale, spacing)
+        try:
+            rv = np.asarray(self._ut_fn(np.asarray(values, dtype=np.float64)), dtype=np.float64)
+            return super().tickStrings(rv, scale, spacing)
+        except Exception:
+            return super().tickStrings(values, scale, spacing)
 
     def mouseDragEvent(self, ev):
         if ev.button() == Qt.LeftButton:
@@ -1305,6 +1369,8 @@ class ChartWindow(QMdiSubWindow):
         self._hist_lod = None     # 当前历史 LOD：0=tick, 1=M1, 2=M5, 3=M15
         self._hist_cover = None   # 已加载的历史窗口 (ms0, ms1)
         self.lod_mode = "auto"    # LOD 下拉：auto=按缩放自动；0..3=固定只显示该级别
+        self._tmap_x = None       # 时间空档压缩映射 knots：真实 x(UTC秒) …
+        self._tmap_y = None       #                        … → 显示 x（空档被压掉后）
         self.setWindowTitle(symbol)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.resize(780, 420)
@@ -1512,6 +1578,8 @@ class ChartWindow(QMdiSubWindow):
             self.last_ask = None
             self.plot.setTitle(f"{self.symbol} 加载失败: {e}")
         # 历史数据不预读：只按当前视野按需加载（见 _refresh_hist_view）
+        self._rebuild_gap_map()
+        self._sync_axis_time_map()
         self._backfilling = True
         try:
             self.redraw()
@@ -1555,6 +1623,107 @@ class ChartWindow(QMdiSubWindow):
             pass
         self._update_title()
 
+    # ---------- 时间空档合并（休市/休盘空白自动压缩） ----------
+    def _rebuild_gap_map(self):
+        """用已加载的数据自动找空档：相邻数据间隔 > GAP_MIN_SEC → 视为休市，压成 GAP_KEEP_SEC。"""
+        try:
+            parts = []
+            if self.times_msc is not None and len(self.times_msc):
+                parts.append(self.times_msc.astype(np.int64) // 1000)
+            if self.hist_ticks is not None and len(self.hist_ticks.get("t", [])):
+                parts.append(self.hist_ticks["t"].astype(np.int64) // 1000)
+            if self.hist is not None and len(self.hist.get("t", [])):
+                parts.append(self.hist["t"].astype(np.int64))
+            if not parts:
+                self._tmap_x = self._tmap_y = None
+                return
+            secs = np.unique(np.concatenate(parts)).astype(np.int64)
+            if len(secs) < 2:
+                self._tmap_x = self._tmap_y = None
+                return
+            real = secs.astype(np.float64) - SERVER_OFFSET_MS / 1000.0
+            gi = np.where(np.diff(real) > GAP_MIN_SEC)[0]
+            if len(gi) == 0:
+                self._tmap_x = self._tmap_y = None
+                return
+            xs = [float(real[0])]
+            ys = [float(real[0])]
+            removed = 0.0
+            for i in gi:
+                a = float(real[i]); b = float(real[i + 1])
+                if a > xs[-1]:
+                    xs.append(a); ys.append(a - removed)
+                removed += (b - a) - GAP_KEEP_SEC
+                if b > xs[-1]:
+                    xs.append(b); ys.append(b - removed)
+            if float(real[-1]) > xs[-1]:
+                xs.append(float(real[-1])); ys.append(float(real[-1]) - removed)
+            xs = np.asarray(xs, float); ys = np.asarray(ys, float)
+            ext = 1e7
+            self._tmap_x = np.concatenate([[xs[0] - ext], xs, [xs[-1] + ext]])
+            self._tmap_y = np.concatenate([[ys[0] - ext], ys, [ys[-1] + ext]])
+        except Exception:
+            self._tmap_x = self._tmap_y = None
+
+    def _ct(self, x):
+        """真实时间 x → 显示 x（空档合并后）。"""
+        try:
+            if self._tmap_x is None:
+                return x
+            return np.interp(x, self._tmap_x, self._tmap_y)
+        except Exception:
+            return x
+
+    def _ut(self, x):
+        """显示 x → 真实时间 x。"""
+        try:
+            if self._tmap_y is None:
+                return x
+            return np.interp(x, self._tmap_y, self._tmap_x)
+        except Exception:
+            return x
+
+    def _plot_hist_layers(self):
+        """把当前 hist / hist_ticks 按压缩后的 x 画出来。"""
+        try:
+            if self._hist_lod == 0 and self.hist_ticks is not None and len(self.hist_ticks.get("t", [])):
+                tm = self.hist_ticks["t"].astype(np.float64) / 1000.0 - SERVER_OFFSET_MS / 1000.0
+                self.hist_tick_curve.setData(self._ct(tm), self.hist_ticks["p"])
+            elif self._hist_lod in (1, 2, 3) and self.hist is not None and len(self.hist.get("t", [])):
+                t = self.hist["t"].astype(np.float64) - SERVER_OFFSET_MS / 1000.0
+                bar_sec = HIST_LOD_TF.get(self._hist_lod, 15) * 60.0
+                self.candle_item.set_data(self._ct(t), self.hist["o"], self.hist["h"],
+                                          self.hist["l"], self.hist["c"], bar_sec=bar_sec)
+        except Exception:
+            pass
+
+    def _sync_axis_time_map(self):
+        """把压缩/还原函数交给 x 轴，让刻度标签仍显示真实时间。"""
+        try:
+            ax = self.plot.getPlotItem().getAxis("bottom")
+            if self._tmap_x is None:
+                ax._ct_fn = None
+                ax._ut_fn = None
+            else:
+                ax._ct_fn = self._ct
+                ax._ut_fn = self._ut
+            ax.picture = None
+            ax.update()
+        except Exception:
+            pass
+
+    def _after_gap_map_change(self, x0, x1, rx0, rx1):
+        """空档映射变了：保持原来的真实时间视野，并用新坐标重画今天的 tick 曲线。"""
+        self._sync_axis_time_map()
+        try:
+            vb = self.plot.getPlotItem().vb
+            nx0 = float(self._ct(rx0)); nx1 = float(self._ct(rx1))
+            if nx1 > nx0 and (abs(nx0 - x0) > 1e-9 or abs(nx1 - x1) > 1e-9):
+                vb.setXRange(nx0, nx1, padding=0)
+        except Exception:
+            pass
+        self.redraw()
+
     def _refresh_hist_view(self, force=False):
         """按当前视野按需加载历史（只取窗口内数据）：LOD 由视野跨度决定。
 
@@ -1567,19 +1736,24 @@ class ChartWindow(QMdiSubWindow):
         try:
             vb = self.plot.getPlotItem().vb
             x0, x1 = vb.viewRange()[0]
-            span = float(x1 - x0)
+            rx0 = float(self._ut(x0)); rx1 = float(self._ut(x1))
+            span = float(rx1 - rx0)
             today0 = self._server_midnight_ms()
-            ms0 = int(x0 * 1000) + SERVER_OFFSET_MS
-            ms1 = int(x1 * 1000) + SERVER_OFFSET_MS
+            ms0 = int(rx0 * 1000) + SERVER_OFFSET_MS
+            ms1 = int(rx1 * 1000) + SERVER_OFFSET_MS
             if ms1 <= ms0:
                 return
             mode = getattr(self, "lod_mode", "auto")
             fixed = (mode != "auto")
-            if not fixed:
-                # 自动：当天始终 tick；只有视野进了今天以前才需要历史图层
-                if ms0 >= today0:
+            if (not fixed) and ms0 >= today0:
+                # 只有今天的视野：历史图层不需要
+                if self._hist_lod is not None or self.hist is not None or self.hist_ticks is not None:
                     self._clear_hist_display()
-                    return
+                    self._rebuild_gap_map()
+                    self._plot_hist_layers()
+                    self._after_gap_map_change(x0, x1, rx0, rx1)
+                return
+            if not fixed:
                 lod = self._pick_hist_lod(span)
                 tgt0, tgt1 = ms0, min(ms1, today0)
             else:
@@ -1612,7 +1786,6 @@ class ChartWindow(QMdiSubWindow):
                     mid = (ticks["bid"].astype(np.float64) + ticks["ask"].astype(np.float64)) / 2.0
                     self.hist_ticks = {"t": tm, "p": mid}
                     self.hist = None
-                    self.hist_tick_curve.setData((tm - SERVER_OFFSET_MS) / 1000.0, mid)
             else:
                 tf = HIST_LOD_TF.get(lod, 15)
                 rates = self.manager.rates_range(self.symbol, tf, d0, d1)
@@ -1630,11 +1803,11 @@ class ChartWindow(QMdiSubWindow):
                         "l": rates["low"].astype(np.float64),
                         "c": rates["close"].astype(np.float64),
                     }
-                    self.candle_item.set_data((t - SERVER_OFFSET_MS // 1000).astype(np.float64),
-                                              self.hist["o"], self.hist["h"], self.hist["l"], self.hist["c"],
-                                              bar_sec=tf * 60.0)
             self._hist_lod = lod
             self._hist_cover = (req0, req1)
+            self._rebuild_gap_map()
+            self._plot_hist_layers()
+            self._after_gap_map_change(x0, x1, rx0, rx1)
             self._apply_today_curve_visibility()
             self._update_title()
         except Exception:
@@ -1668,13 +1841,13 @@ class ChartWindow(QMdiSubWindow):
             x0, x1 = vb.viewRange()[0]
             lo = hi = None
             if self.times_msc is not None and len(self.times_msc):
-                xs = (self.times_msc - SERVER_OFFSET_MS) / 1000.0
+                xs = self._ct((self.times_msc - SERVER_OFFSET_MS) / 1000.0)
                 i0 = int(np.searchsorted(xs, x0)); i1 = int(np.searchsorted(xs, x1)) + 1
                 if i1 > i0:
                     seg = self.prices[i0:i1]
                     lo, hi = float(np.nanmin(seg)), float(np.nanmax(seg))
             if self._hist_lod == 0 and self.hist_ticks is not None and len(self.hist_ticks["t"]):
-                xs = (self.hist_ticks["t"] - SERVER_OFFSET_MS) / 1000.0
+                xs = self._ct(self.hist_ticks["t"].astype(np.float64) / 1000.0 - SERVER_OFFSET_MS / 1000.0)
                 i0 = int(np.searchsorted(xs, x0)); i1 = int(np.searchsorted(xs, x1)) + 1
                 if i1 > i0:
                     seg = self.hist_ticks["p"][i0:i1]
@@ -1682,7 +1855,7 @@ class ChartWindow(QMdiSubWindow):
                     lo = a if lo is None else min(lo, a)
                     hi = b if hi is None else max(hi, b)
             elif self._hist_lod in (1, 2, 3) and self.hist is not None and len(self.hist["t"]):
-                xs = self.hist["t"].astype(np.float64) - SERVER_OFFSET_MS / 1000.0
+                xs = self._ct(self.hist["t"].astype(np.float64) - SERVER_OFFSET_MS / 1000.0)
                 i0 = int(np.searchsorted(xs, x0)); i1 = int(np.searchsorted(xs, x1)) + 1
                 if i1 > i0:
                     a = float(np.nanmin(self.hist["l"][i0:i1])); b = float(np.nanmax(self.hist["h"][i0:i1]))
@@ -1731,7 +1904,7 @@ class ChartWindow(QMdiSubWindow):
     def redraw(self):
         has_tick = self.times_msc is not None and len(self.times_msc) > 0
         if has_tick:
-            x = (self.times_msc - SERVER_OFFSET_MS) / 1000.0
+            x = self._ct((self.times_msc - SERVER_OFFSET_MS) / 1000.0)
             y = self.prices
             self.curve.setData(x, y)
             if self.last_bid is not None and self.last_ask is not None:
@@ -1757,7 +1930,7 @@ class ChartWindow(QMdiSubWindow):
             self.v_line.setVisible(True)
             self.h_line.setVisible(True)
             off = time_display_offset_sec(getattr(self, "_time_mode", "server"))
-            t = datetime.fromtimestamp(mouse.x() + off, tz=timezone.utc)
+            t = datetime.fromtimestamp(float(self._ut(mouse.x())) + off, tz=timezone.utc)
             self.cross_label.setText(f"{mouse.y():.2f}  {t.strftime('%H:%M:%S')}")
             self.cross_label.setPos(mouse.x(), mouse.y())
             self.cross_label.setVisible(True)
@@ -1796,7 +1969,7 @@ class ChartWindow(QMdiSubWindow):
             return
         last_t = (last_ms - SERVER_OFFSET_MS) / 1000.0
         first_t = last_t - DEFAULT_VIEW_SECONDS
-        vb.setXRange(first_t, last_t, padding=0.02)   # 触发 _on_range_changed → 按需加载该窗口的 LOD
+        vb.setXRange(float(self._ct(first_t)), float(self._ct(last_t)), padding=0.02)   # 显示坐标（空档已压缩）
         self._refresh_hist_view()
         self._fit_y_to_view()
 
@@ -1837,7 +2010,7 @@ class ChartWindow(QMdiSubWindow):
                 self.cal_mark_item.clear()
                 self._clear_cal_labels()
                 return
-            xs = np.array([a for a, _ in evs], dtype=np.float64)
+            xs = self._ct(np.array([a for a, _ in evs], dtype=np.float64))
             self.cal_mark_item.set_data(xs)
             vb = self.plot.getPlotItem().vb
             x0, x1 = vb.viewRange()[0]
@@ -1968,7 +2141,7 @@ class ChartWindow(QMdiSubWindow):
         # Qt 场景只失效新包围盒，旧位置的像素不会重绘 -> 拖动后留下残影/柱子被剔除
         self._remove_density_bars()
         self._density_bars = pg.BarGraphItem(
-            x=self._density_centers, height=heights, width=self._density_width, y0=baseline,
+            x=self._ct(self._density_centers), height=heights, width=self._density_width, y0=baseline,
             brush=pg.mkBrush(255, 152, 0, 50), pen=pg.mkPen(None),
         )
         self._density_bars.setZValue(0.5)   # 在价格路径(0)之上、遮罩(1)之下，始终可见
@@ -2027,7 +2200,7 @@ class ChartWindow(QMdiSubWindow):
         if self._act_curve is None:
             self._act_curve = ActivityCurveItem()
             self.plot.addItem(self._act_curve, ignoreBounds=True)
-        self._act_curve.set_data(x, self.prices, bidx, tier_bucket)
+        self._act_curve.set_data(self._ct(x), self.prices, bidx, tier_bucket)
         self.curve.setVisible(False)
 
     def _on_volume_spin_changed(self, *args):
@@ -2291,8 +2464,8 @@ class ChartWindow(QMdiSubWindow):
                 is_long = entry.type == 0
                 line_color = "#00ff00" if is_long else "#ff0000"
                 exit_color = "#90ee90" if is_long else "#ff0000"
-                ex = (entry.time_msc - SERVER_OFFSET_MS) / 1000.0
-                xx = (exit_.time_msc - SERVER_OFFSET_MS) / 1000.0
+                ex = float(self._ct((entry.time_msc - SERVER_OFFSET_MS) / 1000.0))
+                xx = float(self._ct((exit_.time_msc - SERVER_OFFSET_MS) / 1000.0))
                 e_char = "▲" if is_long else "▼"
                 x_char = "▼" if is_long else "▲"
                 self._add_deal_arrow(ex, entry.price, e_char, line_color)
@@ -2313,9 +2486,10 @@ class ChartWindow(QMdiSubWindow):
         """每日竖虚线：只画当前视野内的日期；视野 >14 天就不画（避免满屏虚线）。"""
         try:
             x0, x1 = self.plot.getPlotItem().vb.viewRange()[0]
-            lo = int(x0 * 1000) + SERVER_OFFSET_MS
-            hi = int(x1 * 1000) + SERVER_OFFSET_MS
-            hide = (x1 - x0) > 14 * 86400
+            rx0 = float(self._ut(x0)); rx1 = float(self._ut(x1))
+            lo = int(rx0 * 1000) + SERVER_OFFSET_MS
+            hi = int(rx1 * 1000) + SERVER_OFFSET_MS
+            hide = (rx1 - rx0) > 14 * 86400
             key = None if hide else (lo // 86400000, hi // 86400000)
         except Exception:
             return
@@ -2333,8 +2507,8 @@ class ChartWindow(QMdiSubWindow):
             return
         d = first_date + timedelta(days=1)
         while d <= last_date:
-            x = datetime(d.year, d.month, d.day, tzinfo=timezone(timedelta(hours=2))).timestamp()
-            line = pg.InfiniteLine(angle=90, pos=x, pen=pg.mkPen("#999999", width=2, style=Qt.DashLine))
+            x = self._ct(datetime(d.year, d.month, d.day, tzinfo=timezone(timedelta(hours=2))).timestamp())
+            line = pg.InfiniteLine(angle=90, pos=float(x), pen=pg.mkPen("#999999", width=2, style=Qt.DashLine))
             self.plot.addItem(line, ignoreBounds=True)
             self.separator_lines.append(line)
             d += timedelta(days=1)
