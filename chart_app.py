@@ -11,6 +11,7 @@ import sys
 import os
 import json
 import csv
+import re
 import time
 import subprocess
 import threading
@@ -232,6 +233,118 @@ def format_calendar_value(raw, ev):
     elif unit in CAL_UNIT_WORDS:
         txt += " " + CAL_UNIT_WORDS[unit]
     return txt
+
+
+# ---------- 财经日历「专属」适配：XAUUSD 的关键波动消息 ----------
+# 来源：2026 全年 M5 回测（事件 [t-15min, t+15min] 的振幅/ tick 频率 vs 无事件同时段基线）：
+#   30 分钟振幅 ≥ 2× 全年中位（23.4 美元）的概率 ≥ 20% 的事件组。
+# 事件组（同一时刻会同时出多条）：非农就业 / CPI / PPI / ISM 制造业 / FOMC / JOLTS / ADP / 零售销售 / 初请失业金。
+# 匹配：event_code 或「规范化后的中文事件名」(去空格+小写后完全相同) —— 防名字对不上。
+CAL_ADAPT = {
+    "XAUUSD": {
+        "currency": "USD",
+        "groups": [
+            {"label": "非农就业",
+             "codes": ("nonfarm-payrolls", "private-nonfarm-payrolls", "unemployment-rate",
+                       "u6-unemployment-rate", "average-hourly-earnings-mm", "average-hourly-earnings-yy",
+                       "government-payrolls", "manufacturing-payrolls",
+                       "labor-force-participation-rate", "average-weekly-hours"),
+             "names": ("U6 失业率", "制造业就业人口", "参与率", "周平均工时", "失业率",
+                       "平均时薪年率 y/y", "平均时薪月率 m/m", "政府就业人口",
+                       "私人非农就业人口", "非农就业人口")},
+            {"label": "CPI",
+             "codes": ("consumer-price-index-mm", "consumer-price-index-yy",
+                       "consumer-price-index-ex-food-energy-mm", "consumer-price-index-ex-food-energy-yy",
+                       "consumer-price-index-nsa-mm", "consumer-price-index-ex-food-energy-nsa-mm",
+                       "consumer-price-index", "consumer-price-index-ex-food-energy-nsa"),
+             "names": ("CPI", "CPI n.s.a. 月率m/m", "CPI 年率y/y", "CPI 月率m/m",
+                       "核心CPI n.s.a.", "核心CPI n.s.a. 月率m/m", "核心CPI年率 y/y", "核心CPI月率 m/m")},
+            {"label": "PPI",
+             "codes": ("producer-price-index-mm", "producer-price-index-ex-food-energy-mm",
+                       "producer-price-index-yy", "producer-price-index-ex-food-energy-yy"),
+             "names": ("PPI月率m/m", "核心生产者物价指数(PPI)年率 y/y",
+                       "核心生产者物价指数(PPI)月率 m/m", "生产者物价指数（PPI）年率y/y")},
+            {"label": "ISM 制造业PMI",
+             "codes": ("ism-manufacturing-pmi", "ism-prices-paid",
+                       "ism-manufacturing-employment", "ism-manufacturing-new-orders"),
+             "names": ("ISM 制造业PMI", "ISM 制造业价格支付", "ISM 制造业就业指数", "ISM 制造业新订单")},
+            {"label": "FOMC",
+             "codes": ("fed-interest-rate-decision", "fomc-meeting-statement", "fomc-press-conference"),
+             "names": ("FOMC 会议声明", "美联储利率决议", "联邦公开市场委员会(FOMC)新闻发布会")},
+            {"label": "JOLTS", "codes": ("jolts-job-openings",), "names": ("JOLTS 职位空缺",)},
+            {"label": "ADP", "codes": ("adp-nonfarm-employment-change",), "names": ("ADP非农就业变化",)},
+            {"label": "零售销售",
+             "codes": ("retail-sales-mm", "retail-sales-ex-autos-mm", "retail-control-mm",
+                       "retail-sales-ex-autos-gas-mm", "retail-sales-yy"),
+             "names": ("核心零售销售指数月率 m/m", "零售管理月率m/m", "零售销售指数月率 m/m",
+                       "零售销售额年率 y/y", "零售销售（不包括汽车和天然气）月率m/m")},
+            {"label": "初请失业金",
+             "codes": ("initial-jobless-claims", "continuing-jobless-claims",
+                       "initial-jobless-claims-4-week-average"),
+             "names": ("4周初领失业金平均人数", "初领失业金人数", "续领失业金人数")},
+        ],
+    },
+}
+
+
+def _norm_cal_name(s):
+    return re.sub(r"\s+", "", str(s or "")).lower()
+
+
+def calendar_adapt_label(ev, profile):
+    """该事件是否属于 profile 的「专属」关键波动消息 → 返回分组简称；不适配返回 None。"""
+    prof = CAL_ADAPT.get(profile or "")
+    if not prof:
+        return None
+    if (ev.get("currency") or "") != prof["currency"]:
+        return None
+    code = (ev.get("event_code") or "").strip()
+    nm = _norm_cal_name(ev.get("event"))
+    for g in prof["groups"]:
+        if code and code in g["codes"]:
+            return g["label"]
+        for n in g["names"]:
+            if nm == _norm_cal_name(n):
+                return g["label"]
+    return None
+
+
+_CAL_CACHE = {"mtime": None, "events": None}
+
+
+def calendar_events_cached():
+    """日历 TSV（按文件 mtime 缓存；财经日历表格 & 图表上的消息标线共用）。"""
+    try:
+        p = calendar_file_path()
+        mt = os.path.getmtime(p) if os.path.exists(p) else None
+        if _CAL_CACHE["events"] is None or _CAL_CACHE["mtime"] != mt:
+            _CAL_CACHE["events"] = load_economic_calendar(p) if mt is not None else []
+            _CAL_CACHE["mtime"] = mt
+            _ADAPT_MARKS_CACHE.clear()
+        return _CAL_CACHE["events"] or []
+    except Exception:
+        return []
+
+
+_ADAPT_MARKS_CACHE = {}
+
+
+def adapted_calendar_marks(profile):
+    """profile 的专属关键消息 → [(x 秒, 分组简称)]；同一时刻多条合并成一条。"""
+    key = (profile, _CAL_CACHE.get("mtime"))
+    if key in _ADAPT_MARKS_CACHE:
+        return _ADAPT_MARKS_CACHE[key]
+    out = {}
+    for e in calendar_events_cached():
+        lab = calendar_adapt_label(e, profile)
+        if not lab:
+            continue
+        x = (int(e["epoch_ms"]) - SERVER_OFFSET_MS) / 1000.0
+        if x not in out:
+            out[x] = lab
+    res = sorted(out.items())
+    _ADAPT_MARKS_CACHE[key] = res
+    return res
 
 
 pg.setConfigOptions(antialias=True, background="k", foreground="w")
@@ -1070,6 +1183,56 @@ class CandleItem(pg.GraphicsObject):
                 p.drawLine(QPointF(x - bw / 2.0, c), QPointF(x + bw / 2.0, c))
 
 
+class CalendarMarkItem(pg.GraphicsObject):
+    """专属关键财经消息的提醒：垂直红色虚线（只在视野内绘制）。"""
+
+    def __init__(self):
+        super().__init__()
+        self._xs = np.empty(0, dtype=np.float64)
+        self._bounds = QRectF()
+        self.setZValue(1.8)
+
+    def set_data(self, xs):
+        self._xs = np.asarray(xs, dtype=np.float64)
+        if len(self._xs):
+            x0 = float(self._xs[0]) - 1.0
+            x1 = float(self._xs[-1]) + 1.0
+            self._bounds = QRectF(x0, -1e6, max(x1 - x0, 1.0), 2e6)
+        else:
+            self._bounds = QRectF()
+        self.prepareGeometryChange()
+        self.update()
+
+    def clear(self):
+        self.set_data(np.empty(0, dtype=np.float64))
+
+    def boundingRect(self):
+        return self._bounds
+
+    def paint(self, p, *args):
+        if len(self._xs) == 0:
+            return
+        vb = self.getViewBox()
+        if vb is None:
+            return
+        (x0, x1), _yr = vb.viewRange()
+        i0 = int(np.searchsorted(self._xs, x0))
+        i1 = int(np.searchsorted(self._xs, x1))
+        if i1 <= i0:
+            return
+        pen = QPen(QColor("#ff1744"))
+        pen.setStyle(Qt.DashLine)
+        pen.setWidth(1)
+        pen.setCosmetic(True)
+        p.setPen(pen)
+        yr = _yr[1] - _yr[0]
+        y0 = _yr[0] - yr     # 超出视野一点，缩放时不露空
+        y1 = _yr[1] + yr
+        for i in range(i0, i1):
+            x = float(self._xs[i])
+            p.drawLine(QPointF(x, y0), QPointF(x, y1))
+
+
 class ChartWindow(QMdiSubWindow):
     """单个品种的纯价格路径子窗口（缩放/平移由 pyqtgraph 内置）。"""
 
@@ -1157,6 +1320,11 @@ class ChartWindow(QMdiSubWindow):
         self.hist_tick_curve = self.plot.plot([], [], pen=pg.mkPen("#4da6ff", width=1))
         self.hist_tick_curve.setDownsampling(auto=True, method="peak")
         self.hist_tick_curve.setClipToView(True)
+        # 专属关键财经消息的提醒线（红色虚线 + 顶部名称标签）
+        self.cal_mark_item = CalendarMarkItem()
+        self.plot.addItem(self.cal_mark_item, ignoreBounds=True)
+        self._cal_label_items = []
+        self._cal_label_key = None
         # 实时最佳买卖线：买价(bid) 青 / 卖价(ask) 橙
         self.bid_line = pg.InfiniteLine(angle=0, pen=pg.mkPen(QColor(0, 229, 255, 128), width=2))
         self.ask_line = pg.InfiniteLine(angle=0, pen=pg.mkPen(QColor(255, 145, 0, 128), width=2))
@@ -1259,6 +1427,15 @@ class ChartWindow(QMdiSubWindow):
         self.lod_combo.setToolTip("自动 = 按缩放切换级别（默认）；选了固定级别 → 整张图只显示该级别（当天也一样）")
         self.lod_combo.currentIndexChanged.connect(self._on_lod_mode_changed)
         strip_lay.addWidget(self.lod_combo)
+        self.cal_cb = QCheckBox("启动财经日历" if self.symbol in CAL_ADAPT else "无财经日历")
+        if self.symbol in CAL_ADAPT:
+            self.cal_cb.setChecked(True)          # 默认开
+            self.cal_cb.setToolTip("在图上该品种已适配的关键财经消息位置画红色虚线 + 名称（默认开）")
+            self.cal_cb.toggled.connect(self._toggle_cal_marks)
+        else:
+            self.cal_cb.setEnabled(False)
+            self.cal_cb.setToolTip("该品种还没有专属适配")
+        strip_lay.addWidget(self.cal_cb)
         strip_lay.addStretch(1)
         container_lay.addWidget(strip)
         container_lay.addWidget(self.plot)
@@ -1604,6 +1781,58 @@ class ChartWindow(QMdiSubWindow):
         try:
             self._refresh_hist_view()
             self.refresh_day_separators()
+            self._refresh_cal_marks()
+        except Exception:
+            pass
+
+    def _toggle_cal_marks(self, on=True):
+        """「启动财经日历」勾选框：显示/隐藏专属关键消息的红色虚线标记。"""
+        self._cal_label_key = None
+        self._refresh_cal_marks()
+
+    def _clear_cal_labels(self):
+        for _x, it in getattr(self, "_cal_label_items", []):
+            try:
+                self.plot.removeItem(it)
+            except Exception:
+                pass
+        self._cal_label_items = []
+        self._cal_label_key = None
+
+    def _refresh_cal_marks(self):
+        """专属关键财经消息 → 红色竖虚线（只画视野内）+ 顶部名称标签。"""
+        try:
+            cb = getattr(self, "cal_cb", None)
+            if cb is None or not cb.isEnabled() or not cb.isChecked():
+                self.cal_mark_item.clear()
+                self._clear_cal_labels()
+                return
+            evs = adapted_calendar_marks(self.symbol)
+            if not evs:
+                self.cal_mark_item.clear()
+                self._clear_cal_labels()
+                return
+            xs = np.array([a for a, _ in evs], dtype=np.float64)
+            self.cal_mark_item.set_data(xs)
+            vb = self.plot.getPlotItem().vb
+            x0, x1 = vb.viewRange()[0]
+            i0 = int(np.searchsorted(xs, x0))
+            i1 = int(np.searchsorted(xs, x1))
+            key = (i0, i1)
+            if key != getattr(self, "_cal_label_key", None):
+                self._clear_cal_labels()
+                self._cal_label_key = key
+                if 0 < i1 - i0 <= 30:          # 太多就不画字，免得糊成一片
+                    ytop = vb.viewRange()[1][1]
+                    for i in range(i0, i1):
+                        it = pg.TextItem(evs[i][1], color="#ff5252", anchor=(0, 0))
+                        it.setZValue(1.9)
+                        self.plot.addItem(it, ignoreBounds=True)
+                        it.setPos(float(xs[i]), ytop)
+                        self._cal_label_items.append((float(xs[i]), it))
+            ytop = vb.viewRange()[1][1]
+            for x, it in getattr(self, "_cal_label_items", []):
+                it.setPos(x, ytop)
         except Exception:
             pass
 
@@ -2886,6 +3115,7 @@ class MainWindow(QMainWindow):
         self.shortcut_keys = {k: d for k, _label, d in SHORTCUT_DEFS}   # 可自定义快捷键
         self.time_mode = "server"        # 时间显示：server=服务器时间(UTC+2) / local=本地时间
         self.calendar_events = []        # 经济日历（MQL5 脚本导出）
+        self.cal_adapt = None            # 财经日历「专属」：None 或 "XAUUSD"（高亮该品种关键波动消息）
         self.favorites = []
         self.list_mode = "fav"   # 侧栏列表当前显示：收藏/搜索
         self.replay_engine = None
@@ -3163,6 +3393,14 @@ class MainWindow(QMainWindow):
         btn_refresh.setToolTip("重新读取 MQL5 脚本导出的 economic_calendar.tsv")
         btn_refresh.clicked.connect(self._reload_calendar)
         top.addWidget(btn_refresh)
+        top.addWidget(QLabel("专属"))
+        self.cal_adapt_combo = QComboBox()
+        self.cal_adapt_combo.addItem("无", None)
+        for _prof in CAL_ADAPT:
+            self.cal_adapt_combo.addItem(_prof, _prof)
+        self.cal_adapt_combo.setToolTip("高亮显示该品种的『关键波动』财经消息（与「只看中/高」互不影响）")
+        self.cal_adapt_combo.currentIndexChanged.connect(self._on_cal_adapt_changed)
+        top.addWidget(self.cal_adapt_combo)
         top.addStretch(1)
         self.calendar_info = QLabel("")
         self.calendar_info.setStyleSheet("color: #888888;")
@@ -3328,11 +3566,22 @@ class MainWindow(QMainWindow):
                 if url:
                     tbl.item(r, 3).setToolTip(f"双击打开链接：{url}")
                     tbl.item(r, 3).setForeground(QColor("#80cbc4"))
-                if e["epoch_ms"] <= now_ms:
+                is_next = (e["epoch_ms"] > now_ms) and (not next_marked)
+                if is_next:
+                    next_marked = True
+                lab = calendar_adapt_label(e, self.cal_adapt) if self.cal_adapt else None
+                if lab:
+                    # 专属关键波动消息 → 紫底高亮（和「现在」的黄、下一个的深绿都错开）
+                    for c in range(7):
+                        tbl.item(r, c).setBackground(QColor("#5a2a6e"))
+                    tip0 = tbl.item(r, 3).toolTip()
+                    tbl.item(r, 3).setToolTip(
+                        (tip0 + "\n" if tip0 else "")
+                        + f"专属 {self.cal_adapt}：{lab}（历史大波动概率高 → 谨慎）")
+                elif e["epoch_ms"] <= now_ms:
                     for c in range(7):        # 已过的事件 → 变灰
                         tbl.item(r, c).setForeground(QColor("#6b6b6b"))
-                elif not next_marked:
-                    next_marked = True
+                elif is_next:
                     for c in range(7):        # 下一个事件 → 深绿底高亮
                         tbl.item(r, c).setBackground(QColor("#173a2a"))
                 row_events[r] = e
@@ -3356,6 +3605,15 @@ class MainWindow(QMainWindow):
 
     def _on_calendar_date_changed(self, *args):
         self._scroll_to_calendar_date()
+
+    def _on_cal_adapt_changed(self, *args):
+        """切换财经日历「专属」：只改高亮（不改变「只看中/高」过滤、保持滚动位置）。"""
+        try:
+            self.cal_adapt = self.cal_adapt_combo.currentData()
+            self._cal_keep_scroll = True
+            self._refresh_calendar()
+        except Exception:
+            pass
 
     def _scroll_to_calendar_date(self):
         try:
