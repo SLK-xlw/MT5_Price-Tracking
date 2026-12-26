@@ -10,6 +10,7 @@
 import sys
 import os
 import json
+import csv
 import time
 import subprocess
 import threading
@@ -111,6 +112,58 @@ def _update_pull_worker():
     if rc == 0:
         return "pulled", out or "已更新"
     return "error", (err or out or "git pull 失败")[-300:]
+
+
+# ---------- 经济日历（数据由 MT5 的 CalendarExport.mq5 导出，时间为交易服务器时间） ----------
+CALENDAR_FILE_NAME = "economic_calendar.tsv"
+CAL_IMPORTANCE_TEXT = {0: "无", 1: "低", 2: "中", 3: "高"}
+
+
+def calendar_file_path():
+    """MT5 的 Common\\Files 目录下的日历导出文件（CalendarExport.mq5 写在这里）。"""
+    appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
+    return os.path.join(appdata, "MetaQuotes", "Terminal", "Common", "Files", CALENDAR_FILE_NAME)
+
+
+def load_economic_calendar(path=None):
+    """读 CalendarExport.mq5 导出的 TSV（UTF-16）→ list[dict]（按时间升序）。"""
+    try:
+        path = path or calendar_file_path()
+        if not os.path.exists(path):
+            return []
+        try:
+            f = open(path, "r", encoding="utf-16", errors="replace")
+        except Exception:
+            f = open(path, "r", encoding="utf-8", errors="replace")
+        with f:
+            rows = list(csv.DictReader(f, delimiter="\t"))
+        out = []
+        for r in rows:
+            try:
+                ms = int(float((r.get("epoch_ms") or "0").strip()))
+            except Exception:
+                continue
+            if ms <= 0:
+                continue
+            try:
+                imp = int(float(r.get("importance") or 0))
+            except Exception:
+                imp = 0
+            out.append({
+                "epoch_ms": ms,
+                "currency": (r.get("currency") or "").strip(),
+                "country": (r.get("country") or "").strip(),
+                "importance": imp,
+                "event": (r.get("event") or "").strip(),
+                "actual": (r.get("actual") or "").strip(),
+                "forecast": (r.get("forecast") or "").strip(),
+                "previous": (r.get("previous") or "").strip(),
+                "event_id": (r.get("event_id") or "").strip(),
+            })
+        out.sort(key=lambda e: e["epoch_ms"])
+        return out
+    except Exception:
+        return []
 
 
 pg.setConfigOptions(antialias=True, background="k", foreground="w")
@@ -2423,6 +2476,8 @@ class MainWindow(QMainWindow):
         self.sltp_global = {"sl": 0, "tp": 0}   # 全局默认（未单独设置的品种）
         self.volume_defaults = {}        # 手数（按品种记住）：{symbol: 手数}
         self.shortcut_keys = {k: d for k, _label, d in SHORTCUT_DEFS}   # 可自定义快捷键
+        self.time_mode = "server"        # 时间显示：server=服务器时间(UTC+2) / local=本地时间
+        self.calendar_events = []        # 经济日历（MQL5 脚本导出）
         self.favorites = []
         self.list_mode = "fav"   # 侧栏列表当前显示：收藏/搜索
         self.replay_engine = None
@@ -2445,6 +2500,7 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_sidebar()
         self._build_positions_panel()
+        self._build_calendar_dock()
         self._add_dock_menu_actions()
 
         self.status_timer = QTimer(self)
@@ -2454,6 +2510,8 @@ class MainWindow(QMainWindow):
         self._build_shortcuts()
         self.restore_layout()
         self._refresh_replay_symbols()
+        self._apply_time_mode_ui()
+        self._reload_calendar()
 
         self.pos_panel_timer = QTimer(self)
         self.pos_panel_timer.timeout.connect(self._refresh_panels)
@@ -2644,6 +2702,14 @@ class MainWindow(QMainWindow):
         m_pers.addAction("自动缩放(全图)", self._view_all)
         m_pers.addAction("默认止盈止损…", self._edit_default_sltp)
         m_pers.addAction("快捷键设定…", self._edit_shortcuts)
+        m_time = m_pers.addMenu("时间显示")
+        self.act_time_server = m_time.addAction("服务器时间 (UTC+2)")
+        self.act_time_server.setCheckable(True)
+        self.act_time_server.setChecked(True)
+        self.act_time_server.triggered.connect(lambda: self._set_time_mode("server"))
+        self.act_time_local = m_time.addAction("本地时间")
+        self.act_time_local.setCheckable(True)
+        self.act_time_local.triggered.connect(lambda: self._set_time_mode("local"))
 
     def _view_all(self):
         cw = self._active_chart()
@@ -2652,10 +2718,122 @@ class MainWindow(QMainWindow):
 
     def _add_dock_menu_actions(self):
         """窗口菜单 → 各面板显示开关（被 × 关掉后，从这里再调出来）。"""
-        for dock in (self.symbols_dock, self.equity_dock, self.orders_dock, self.replay_dock):
+        for dock in (self.symbols_dock, self.equity_dock, self.orders_dock, self.replay_dock,
+                     self.calendar_dock):
             act = dock.toggleViewAction()
             act.setText(dock.windowTitle())
             self._dock_menu.addAction(act)
+
+    # ---------- 财经日历（MQL5 CalendarExport 脚本导出的数据，服务器时间） ----------
+    def _build_calendar_dock(self):
+        dock = QDockWidget("财经日历", self)
+        dock.setObjectName("calendar_dock")
+        self.calendar_dock = dock
+        dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable
+                         | QDockWidget.DockWidgetClosable)
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(4)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        top.addWidget(QLabel("日期"))
+        self.calendar_date = QDateEdit(QDate.currentDate())
+        self.calendar_date.setDisplayFormat("yyyy-MM-dd")
+        self.calendar_date.setCalendarPopup(True)
+        self.calendar_date.setToolTip("按服务器日期筛选；点开日历选一天")
+        self.calendar_date.dateChanged.connect(self._refresh_calendar)
+        top.addWidget(self.calendar_date)
+        btn_today = QPushButton("今天")
+        btn_today.clicked.connect(lambda: self.calendar_date.setDate(QDate.currentDate()))
+        top.addWidget(btn_today)
+        self.calendar_high_cb = QCheckBox("只看中/高")
+        self.calendar_high_cb.toggled.connect(self._refresh_calendar)
+        top.addWidget(self.calendar_high_cb)
+        btn_refresh = QPushButton("刷新")
+        btn_refresh.setToolTip("重新读取 MQL5 脚本导出的 economic_calendar.tsv")
+        btn_refresh.clicked.connect(self._reload_calendar)
+        top.addWidget(btn_refresh)
+        top.addStretch(1)
+        self.calendar_info = QLabel("")
+        self.calendar_info.setStyleSheet("color: #888888;")
+        top.addWidget(self.calendar_info)
+        lay.addLayout(top)
+
+        self.calendar_table = QTableWidget(0, 7)
+        self.calendar_table.setHorizontalHeaderLabels(["时间", "货币", "重要度", "事件", "实际", "预测", "前值"])
+        hh = self.calendar_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.calendar_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.calendar_table.verticalHeader().setVisible(False)
+        lay.addWidget(self.calendar_table)
+
+        dock.setWidget(w)
+        self.addDockWidget(Qt.BottomDockWidgetArea, dock)
+        self.tabifyDockWidget(self.replay_dock, dock)
+        self.orders_dock.raise_()
+
+    def _reload_calendar(self):
+        self.calendar_events = load_economic_calendar()
+        self._refresh_calendar()
+
+    def _fmt_cal_time(self, epoch_ms):
+        """服务器时间(当 UTC 读的 epoch) → 按当前时间模式显示 HH:MM。"""
+        try:
+            if getattr(self, "time_mode", "server") == "local":
+                dt = datetime.fromtimestamp((int(epoch_ms) - SERVER_OFFSET_MS) / 1000.0,
+                                            tz=timezone.utc).astimezone()
+            else:
+                dt = datetime.fromtimestamp(int(epoch_ms) / 1000.0, tz=timezone.utc)
+            return dt.strftime("%H:%M")
+        except Exception:
+            return ""
+
+    def _refresh_calendar(self, *args):
+        if not hasattr(self, "calendar_table"):
+            return
+        try:
+            day = self.calendar_date.date().toPython()
+            start_ms = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() * 1000)
+            end_ms = start_ms + 86_400_000
+            evs = [e for e in self.calendar_events if start_ms <= int(e["epoch_ms"]) < end_ms]
+            if self.calendar_high_cb.isChecked():
+                evs = [e for e in evs if e["importance"] >= 2]
+            evs.sort(key=lambda e: e["epoch_ms"])
+            tbl = self.calendar_table
+            tbl.setRowCount(len(evs))
+            for r, e in enumerate(evs):
+                imp = e.get("importance", 0)
+                vals = [self._fmt_cal_time(e["epoch_ms"]), e.get("currency", ""),
+                        CAL_IMPORTANCE_TEXT.get(imp, str(imp)),
+                        e.get("event", ""), e.get("actual", ""), e.get("forecast", ""), e.get("previous", "")]
+                for c, v in enumerate(vals):
+                    it = QTableWidgetItem(str(v))
+                    it.setTextAlignment((Qt.AlignLeft if c == 3 else Qt.AlignCenter) | Qt.AlignVCenter)
+                    if c == 2:
+                        it.setForeground(QColor("#ff5252" if imp >= 3 else ("#ffb300" if imp == 2 else "#9e9e9e")))
+                    tbl.setItem(r, c, it)
+            mode_txt = "本地时间" if getattr(self, "time_mode", "server") == "local" else "服务器时间 UTC+2"
+            if not self.calendar_events:
+                self.calendar_info.setText("无数据 — 请在 MT5 里运行 CalendarExport 脚本（见 README）")
+            else:
+                self.calendar_info.setText(f"共 {len(evs)} 条 · 时间: {mode_txt}")
+        except Exception:
+            pass
+
+    def _set_time_mode(self, mode):
+        self.time_mode = "local" if mode == "local" else "server"
+        self._apply_time_mode_ui()
+        self._refresh_calendar()
+
+    def _apply_time_mode_ui(self):
+        try:
+            self.act_time_server.setChecked(self.time_mode == "server")
+            self.act_time_local.setChecked(self.time_mode == "local")
+        except Exception:
+            pass
 
     def _on_tabbed_toggled(self, on):
         if on:
@@ -3271,6 +3449,7 @@ class MainWindow(QMainWindow):
             "sltp_global": self.sltp_global,
             "volume_defaults": self.volume_defaults,
             "shortcuts": self.shortcut_keys,
+            "time_mode": self.time_mode,
             "dock_state": bytes(self.saveState()).hex(),
         }
         try:
@@ -3314,6 +3493,10 @@ class MainWindow(QMainWindow):
                     if k in self.shortcut_keys:
                         self.shortcut_keys[k] = str(v)
                 self._apply_shortcuts()
+            tm = state.get("time_mode")
+            if tm in ("server", "local"):
+                self.time_mode = tm
+                self._apply_time_mode_ui()
             for sym in state.get("symbols", []):
                 self._open_symbol(sym)
             for sym, g in state.get("charts", {}).items():
@@ -3326,6 +3509,9 @@ class MainWindow(QMainWindow):
                 try:
                     if self.replay_dock not in self.tabifiedDockWidgets(self.orders_dock):
                         self.tabifyDockWidget(self.orders_dock, self.replay_dock)
+                        self.orders_dock.raise_()
+                    if self.calendar_dock not in self.tabifiedDockWidgets(self.orders_dock):
+                        self.tabifyDockWidget(self.replay_dock, self.calendar_dock)
                         self.orders_dock.raise_()
                 except Exception:
                     pass
