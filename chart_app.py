@@ -2855,6 +2855,22 @@ class MainWindow(QMainWindow):
         self.calendar_timer = QTimer(self)
         self.calendar_timer.timeout.connect(self._maybe_reload_calendar)
         self.calendar_timer.start(3000)
+        # 每 30 秒更新「现在」分隔行：已过事件变灰 / 下一个事件高亮 / 当前时间跟着走
+        self.calendar_now_timer = QTimer(self)
+        self.calendar_now_timer.timeout.connect(self._update_calendar_now)
+        self.calendar_now_timer.start(30000)
+
+    def _update_calendar_now(self):
+        """只重画、不动滚动位置：刷新「现在」分隔行位置和各事件亮暗。"""
+        try:
+            sb = self.calendar_table.verticalScrollBar()
+            pos = sb.value()
+            self._cal_keep_scroll = True
+            self._refresh_calendar()
+            sb.setValue(pos)
+            QTimer.singleShot(0, lambda: sb.setValue(min(pos, sb.maximum())))
+        except Exception:
+            pass
 
     def _reload_calendar(self):
         try:
@@ -2895,11 +2911,18 @@ class MainWindow(QMainWindow):
             if self.calendar_high_cb.isChecked():
                 evs = [e for e in evs if e["importance"] >= 2]
             evs.sort(key=lambda e: e["epoch_ms"])
+            # 当前时间（实时钟）→ 换算成「服务器墙钟」的 epoch 毫秒，和事件的 epoch_ms 同基准
+            now_ms = int(time.time() * 1000) + SERVER_OFFSET_MS
+            mode_lbl = "GMT+8" if getattr(self, "time_mode", "server") == "local" else "服务器 UTC+2"
             rows = []
             day_rows = {}
             day_counts = {}
             prev = None
+            now_placed = False
             for e in evs:
+                if not now_placed and e["epoch_ms"] > now_ms:
+                    rows.append(("now", None))     # 「现在」分隔行插在最后一个已过事件之后
+                    now_placed = True
                 day = datetime.fromtimestamp(int(e["epoch_ms"]) / 1000.0, tz=timezone.utc).date()
                 if day != prev:
                     rows.append(("day", day))
@@ -2907,6 +2930,8 @@ class MainWindow(QMainWindow):
                     prev = day
                 rows.append(("ev", e))
                 day_counts[day] = day_counts.get(day, 0) + 1
+            if not now_placed:
+                rows.append(("now", None))
             tbl = self.calendar_table
             tbl.setUpdatesEnabled(False)   # 批量重画时先关刷新
             tbl.clearSpans()
@@ -2914,7 +2939,23 @@ class MainWindow(QMainWindow):
             tbl.setRowCount(len(rows))
             wk = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
             row_events = {}
+            next_marked = False
+            now_row_idx = None
             for r, (kind, obj) in enumerate(rows):
+                if kind == "now":
+                    now_row_idx = r
+                    it = QTableWidgetItem(f"　─── 现在 {self._fmt_cal_time(now_ms)}（{mode_lbl}） ───")
+                    it.setFlags(Qt.NoItemFlags)
+                    it.setForeground(QColor("#ffd54f"))
+                    f = it.font()
+                    f.setBold(True)
+                    it.setFont(f)
+                    it.setBackground(QColor("#2a2300"))
+                    it.setTextAlignment(Qt.AlignCenter)
+                    tbl.setItem(r, 0, it)
+                    tbl.setSpan(r, 0, 1, 7)
+                    row_events[r] = None
+                    continue
                 if kind == "day":
                     it = QTableWidgetItem(f"  {obj.isoformat()}  {wk[obj.weekday()]}   （{day_counts[obj]} 条）")
                     it.setFlags(Qt.NoItemFlags)
@@ -2945,7 +2986,15 @@ class MainWindow(QMainWindow):
                 if url:
                     tbl.item(r, 3).setToolTip(f"双击打开链接：{url}")
                     tbl.item(r, 3).setForeground(QColor("#80cbc4"))
+                if e["epoch_ms"] <= now_ms:
+                    for c in range(7):        # 已过的事件 → 变灰
+                        tbl.item(r, c).setForeground(QColor("#6b6b6b"))
+                elif not next_marked:
+                    next_marked = True
+                    for c in range(7):        # 下一个事件 → 深绿底高亮
+                        tbl.item(r, c).setBackground(QColor("#173a2a"))
                 row_events[r] = e
+            self._cal_now_row = now_row_idx
             self._cal_day_rows = day_rows
             self._cal_row_events = row_events
             if not self.calendar_events:
@@ -2953,7 +3002,10 @@ class MainWindow(QMainWindow):
             else:
                 self.calendar_info.setText("")
             tbl.setUpdatesEnabled(True)
-            QTimer.singleShot(0, self._scroll_to_calendar_date)   # 等布局完成后滚到今天
+            if getattr(self, "_cal_keep_scroll", False):
+                self._cal_keep_scroll = False
+            else:
+                QTimer.singleShot(0, self._scroll_to_calendar_date)   # 等布局完成后滚到今天
         except Exception:
             try:
                 self.calendar_table.setUpdatesEnabled(True)
@@ -2967,6 +3019,10 @@ class MainWindow(QMainWindow):
         try:
             d = self.calendar_date.date().toPython().isoformat()
             r = getattr(self, "_cal_day_rows", {}).get(d)
+            if self.calendar_date.date() == QDate.currentDate():
+                rnow = getattr(self, "_cal_now_row", None)
+                if rnow is not None:
+                    r = max(0, rnow - 2)   # 今天：滚到「现在」附近（上面留两行已过的做参照）
             if r is not None:
                 it = self.calendar_table.item(r, 0)
                 if it is not None:
