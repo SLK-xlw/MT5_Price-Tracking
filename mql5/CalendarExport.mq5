@@ -45,7 +45,7 @@ void OnStart()
    }
 
    FileWriteString(fh,
-      "time\tepoch_ms\tcurrency\tcountry\timportance\tevent\tactual\tforecast\tprevious\tevent_id\r\n");
+      "time\tepoch_ms\tcurrency\tcountry\timportance\tevent\tactual\tforecast\tprevious\tevent_id\tsource_url\tevent_code\r\n");
 
    int written = 0;
    for(int i = 0; i < n; i++)
@@ -74,6 +74,13 @@ void OnStart()
       StringReplace(evname, "\r", " ");
       StringReplace(evname, "\n", " ");
 
+      string src = ev.source_url;
+      StringReplace(src, "\t", " ");
+      StringReplace(src, "\r", " ");
+      StringReplace(src, "\n", " ");
+      string code = ev.event_code;
+      StringReplace(code, "\t", " ");
+
       FileWriteString(fh,
          TimeToString(t, TIME_DATE|TIME_MINUTES) + "\t" +
          IntegerToString(ms) + "\t" +
@@ -84,7 +91,9 @@ void OnStart()
          ValStr(values[i].actual_value) + "\t" +
          ValStr(values[i].forecast_value) + "\t" +
          ValStr(values[i].prev_value) + "\t" +
-         IntegerToString((long)values[i].event_id) + "\r\n");
+         IntegerToString((long)values[i].event_id) + "\t" +
+         src + "\t" +
+         code + "\r\n");
       written++;
    }
 

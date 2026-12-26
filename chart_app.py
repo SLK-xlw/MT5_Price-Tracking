@@ -18,15 +18,15 @@ from datetime import datetime, timezone, timedelta
 
 import numpy as np
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate, QPointF, QEvent, QPoint
-from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen, QPolygonF, QCursor
+from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate, QPointF, QEvent, QPoint, QUrl
+from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen, QPolygonF, QCursor, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QListWidget, QPushButton, QMdiArea, QMdiSubWindow, QDockWidget, QToolBar,
     QSizePolicy, QMenu, QMenuBar, QTableWidget, QTableWidgetItem, QHeaderView,
     QDoubleSpinBox, QTabWidget, QSpinBox, QComboBox, QSlider, QStyleOptionSlider, QStyle, QCheckBox, QDateEdit,
     QGraphicsRectItem, QGraphicsItem, QTabBar, QMessageBox,
-    QDialog, QFormLayout, QDialogButtonBox, QKeySequenceEdit, QFrame,
+    QDialog, QFormLayout, QDialogButtonBox, QKeySequenceEdit, QFrame, QAbstractItemView,
 )
 import pyqtgraph as pg
 
@@ -159,6 +159,8 @@ def load_economic_calendar(path=None):
                 "forecast": (r.get("forecast") or "").strip(),
                 "previous": (r.get("previous") or "").strip(),
                 "event_id": (r.get("event_id") or "").strip(),
+                "source_url": (r.get("source_url") or "").strip(),
+                "event_code": (r.get("event_code") or "").strip(),
             })
         out.sort(key=lambda e: e["epoch_ms"])
         return out
@@ -2707,7 +2709,7 @@ class MainWindow(QMainWindow):
         self.act_time_server.setCheckable(True)
         self.act_time_server.setChecked(True)
         self.act_time_server.triggered.connect(lambda: self._set_time_mode("server"))
-        self.act_time_local = m_time.addAction("本地时间")
+        self.act_time_local = m_time.addAction("GMT+8")
         self.act_time_local.setCheckable(True)
         self.act_time_local.triggered.connect(lambda: self._set_time_mode("local"))
 
@@ -2742,8 +2744,8 @@ class MainWindow(QMainWindow):
         self.calendar_date = QDateEdit(QDate.currentDate())
         self.calendar_date.setDisplayFormat("yyyy-MM-dd")
         self.calendar_date.setCalendarPopup(True)
-        self.calendar_date.setToolTip("按服务器日期筛选；点开日历选一天")
-        self.calendar_date.dateChanged.connect(self._refresh_calendar)
+        self.calendar_date.setToolTip("快速定位到某一天（滚动到那一天），不过滤")
+        self.calendar_date.dateChanged.connect(self._on_calendar_date_changed)
         top.addWidget(self.calendar_date)
         btn_today = QPushButton("今天")
         btn_today.clicked.connect(lambda: self.calendar_date.setDate(QDate.currentDate()))
@@ -2768,12 +2770,12 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(3, QHeaderView.Stretch)
         self.calendar_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.calendar_table.verticalHeader().setVisible(False)
+        self.calendar_table.cellDoubleClicked.connect(self._on_calendar_double_click)
         lay.addWidget(self.calendar_table)
 
         dock.setWidget(w)
         self.addDockWidget(Qt.BottomDockWidgetArea, dock)
-        self.tabifyDockWidget(self.replay_dock, dock)
-        self.orders_dock.raise_()
+        self.splitDockWidget(self.orders_dock, dock, Qt.Horizontal)   # 和订单同级：独立 dock（不 tab 化），可拖动
         # 导出文件被重新写（用户在 MT5 里跑 CalendarExport）→ 自动重载，不用手工点刷新
         self._cal_file_mtime = None
         self.calendar_timer = QTimer(self)
@@ -2803,7 +2805,7 @@ class MainWindow(QMainWindow):
         try:
             if getattr(self, "time_mode", "server") == "local":
                 dt = datetime.fromtimestamp((int(epoch_ms) - SERVER_OFFSET_MS) / 1000.0,
-                                            tz=timezone.utc).astimezone()
+                                            tz=timezone.utc).astimezone(timezone(timedelta(hours=8)))
             else:
                 dt = datetime.fromtimestamp(int(epoch_ms) / 1000.0, tz=timezone.utc)
             return dt.strftime("%H:%M")
@@ -2811,19 +2813,47 @@ class MainWindow(QMainWindow):
             return ""
 
     def _refresh_calendar(self, *args):
+        """重画整个日历列表：连续显示所有事件，每天前插一行日期分隔（日期框只负责滚动定位）。"""
         if not hasattr(self, "calendar_table"):
             return
         try:
-            day = self.calendar_date.date().toPython()
-            start_ms = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() * 1000)
-            end_ms = start_ms + 86_400_000
-            evs = [e for e in self.calendar_events if start_ms <= int(e["epoch_ms"]) < end_ms]
+            evs = list(self.calendar_events)
             if self.calendar_high_cb.isChecked():
                 evs = [e for e in evs if e["importance"] >= 2]
             evs.sort(key=lambda e: e["epoch_ms"])
+            rows = []
+            day_rows = {}
+            day_counts = {}
+            prev = None
+            for e in evs:
+                day = datetime.fromtimestamp(int(e["epoch_ms"]) / 1000.0, tz=timezone.utc).date()
+                if day != prev:
+                    rows.append(("day", day))
+                    day_rows.setdefault(day.isoformat(), len(rows) - 1)
+                    prev = day
+                rows.append(("ev", e))
+                day_counts[day] = day_counts.get(day, 0) + 1
             tbl = self.calendar_table
-            tbl.setRowCount(len(evs))
-            for r, e in enumerate(evs):
+            tbl.setUpdatesEnabled(False)   # 批量重画时先关刷新
+            tbl.clearSpans()
+            tbl.setRowCount(0)             # 必须先清空：直接对已有行的表 setItem 会卡死（Qt 表格老数据）
+            tbl.setRowCount(len(rows))
+            wk = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+            row_events = {}
+            for r, (kind, obj) in enumerate(rows):
+                if kind == "day":
+                    it = QTableWidgetItem(f"  {obj.isoformat()}  {wk[obj.weekday()]}   （{day_counts[obj]} 条）")
+                    it.setFlags(Qt.NoItemFlags)
+                    it.setForeground(QColor("#4da6ff"))
+                    f = it.font()
+                    f.setBold(True)
+                    it.setFont(f)
+                    it.setBackground(QColor("#1a1a1a"))
+                    tbl.setItem(r, 0, it)
+                    tbl.setSpan(r, 0, 1, 7)
+                    row_events[r] = None
+                    continue
+                e = obj
                 imp = e.get("importance", 0)
                 vals = [self._fmt_cal_time(e["epoch_ms"]), e.get("currency", ""),
                         CAL_IMPORTANCE_TEXT.get(imp, str(imp)),
@@ -2834,11 +2864,50 @@ class MainWindow(QMainWindow):
                     if c == 2:
                         it.setForeground(QColor("#ff5252" if imp >= 3 else ("#ffb300" if imp == 2 else "#9e9e9e")))
                     tbl.setItem(r, c, it)
-            mode_txt = "本地时间" if getattr(self, "time_mode", "server") == "local" else "服务器时间 UTC+2"
+                url = (e.get("source_url") or "").strip()
+                if url:
+                    tbl.item(r, 3).setToolTip(f"双击打开链接：{url}")
+                    tbl.item(r, 3).setForeground(QColor("#80cbc4"))
+                row_events[r] = e
+            self._cal_day_rows = day_rows
+            self._cal_row_events = row_events
+            mode_txt = "GMT+8" if getattr(self, "time_mode", "server") == "local" else "服务器时间 UTC+2"
             if not self.calendar_events:
                 self.calendar_info.setText("无数据 — 请在 MT5 里运行 CalendarExport 脚本（见 README）")
             else:
-                self.calendar_info.setText(f"共 {len(evs)} 条 · 时间: {mode_txt}")
+                self.calendar_info.setText(f"共 {len(evs)} 条 · 时间: {mode_txt} · 双击事件可打开链接")
+            tbl.setUpdatesEnabled(True)
+            QTimer.singleShot(0, self._scroll_to_calendar_date)   # 等布局完成后滚到今天
+        except Exception:
+            try:
+                self.calendar_table.setUpdatesEnabled(True)
+            except Exception:
+                pass
+
+    def _on_calendar_date_changed(self, *args):
+        self._scroll_to_calendar_date()
+
+    def _scroll_to_calendar_date(self):
+        try:
+            d = self.calendar_date.date().toPython().isoformat()
+            r = getattr(self, "_cal_day_rows", {}).get(d)
+            if r is not None:
+                it = self.calendar_table.item(r, 0)
+                if it is not None:
+                    self.calendar_table.scrollToItem(it, QAbstractItemView.PositionAtTop)
+        except Exception:
+            pass
+
+    def _on_calendar_double_click(self, row, col):
+        e = getattr(self, "_cal_row_events", {}).get(row)
+        if e is None:
+            return
+        url = (e.get("source_url") or "").strip()
+        if not url:
+            self.statusBar().showMessage("这条事件没有链接", 3000)
+            return
+        try:
+            QDesktopServices.openUrl(QUrl(url))
         except Exception:
             pass
 
@@ -3529,9 +3598,11 @@ class MainWindow(QMainWindow):
                     if self.replay_dock not in self.tabifiedDockWidgets(self.orders_dock):
                         self.tabifyDockWidget(self.orders_dock, self.replay_dock)
                         self.orders_dock.raise_()
-                    if self.calendar_dock not in self.tabifiedDockWidgets(self.orders_dock):
-                        self.tabifyDockWidget(self.replay_dock, self.calendar_dock)
-                        self.orders_dock.raise_()
+                    # 旧布局里财经日历是和订单 tab 在一起的：现在要求独立 dock（不 tab 化，可拖动）
+                    if (self.calendar_dock in self.tabifiedDockWidgets(self.orders_dock)
+                            or self.calendar_dock in self.tabifiedDockWidgets(self.replay_dock)):
+                        self.addDockWidget(Qt.BottomDockWidgetArea, self.calendar_dock)
+                        self.splitDockWidget(self.orders_dock, self.calendar_dock, Qt.Horizontal)
                 except Exception:
                     pass
         except Exception:
