@@ -161,11 +161,75 @@ def load_economic_calendar(path=None):
                 "event_id": (r.get("event_id") or "").strip(),
                 "source_url": (r.get("source_url") or "").strip(),
                 "event_code": (r.get("event_code") or "").strip(),
+                "unit": (r.get("unit") or "").strip(),
+                "multiplier": (r.get("multiplier") or "").strip(),
+                "digits": (r.get("digits") or "").strip(),
+                "currency_symbol": (r.get("currency_symbol") or "").strip(),
             })
         out.sort(key=lambda e: e["epoch_ms"])
         return out
     except Exception:
         return []
+
+
+CAL_MULTIPLIER_SUFFIX = {
+    "CALENDAR_MULTIPLIER_THOUSANDS": "K",
+    "CALENDAR_MULTIPLIER_MILLIONS": "M",
+    "CALENDAR_MULTIPLIER_BILLIONS": "B",
+    "CALENDAR_MULTIPLIER_TRILLIONS": "T",
+}
+CAL_UNIT_WORDS = {
+    "CALENDAR_UNIT_HOUR": "h",
+    "CALENDAR_UNIT_JOB": "jobs",
+    "CALENDAR_UNIT_RIG": "rigs",
+    "CALENDAR_UNIT_PEOPLE": "people",
+    "CALENDAR_UNIT_MORTGAGE": "mortgages",
+    "CALENDAR_UNIT_VOTE": "votes",
+    "CALENDAR_UNIT_BARREL": "barrels",
+    "CALENDAR_UNIT_CUBICFEET": "cubic feet",
+    "CALENDAR_UNIT_POSITION": "positions",
+    "CALENDAR_UNIT_BUILDING": "buildings",
+}
+
+
+def format_calendar_value(raw, ev):
+    """把 MT5 日历的 long 原始值（数值×1e6）按 MT5 的展示方式格式化。
+
+    MT5 原生日历：按 digits 保留小数 + unit 单位（%、货币符号…）+ multiplier（K/M/B/T 数量级）。
+    """
+    s = ("" if raw is None else str(raw)).strip()
+    if not s:
+        return ""
+    meta = (ev.get("unit") or "") or (ev.get("multiplier") or "") or (ev.get("digits") or "")
+    if not meta:
+        return s            # 旧版导出（没带单位元数据）：退回原始整数
+    try:
+        n = int(float(s))
+    except Exception:
+        return s
+    v = n / 1_000_000.0        # MqlCalendarValue 里的 actual/forecast/prev 都是 数值×1e6
+    suf = CAL_MULTIPLIER_SUFFIX.get(ev.get("multiplier") or "", "")
+    try:
+        digits = max(0, min(8, int(float(ev.get("digits") or 0))))
+    except Exception:
+        digits = 2
+    txt = f"{v:.{digits}f}"
+    if suf:
+        txt += " " + suf
+    unit = ev.get("unit") or ""
+    if unit == "CALENDAR_UNIT_PERCENT":
+        txt += "%"
+    elif unit == "CALENDAR_UNIT_USD":
+        txt = "$" + txt
+    elif unit == "CALENDAR_UNIT_CURRENCY":
+        sym = ev.get("currency_symbol") or ""
+        if sym:
+            txt = sym + txt
+        elif ev.get("currency"):
+            txt = ev["currency"] + " " + txt
+    elif unit in CAL_UNIT_WORDS:
+        txt += " " + CAL_UNIT_WORDS[unit]
+    return txt
 
 
 pg.setConfigOptions(antialias=True, background="k", foreground="w")
@@ -2857,7 +2921,10 @@ class MainWindow(QMainWindow):
                 imp = e.get("importance", 0)
                 vals = [self._fmt_cal_time(e["epoch_ms"]), e.get("currency", ""),
                         CAL_IMPORTANCE_TEXT.get(imp, str(imp)),
-                        e.get("event", ""), e.get("actual", ""), e.get("forecast", ""), e.get("previous", "")]
+                        e.get("event", ""),
+                        format_calendar_value(e.get("actual", ""), e),
+                        format_calendar_value(e.get("forecast", ""), e),
+                        format_calendar_value(e.get("previous", ""), e)]
                 for c, v in enumerate(vals):
                     it = QTableWidgetItem(str(v))
                     it.setTextAlignment((Qt.AlignLeft if c == 3 else Qt.AlignCenter) | Qt.AlignVCenter)

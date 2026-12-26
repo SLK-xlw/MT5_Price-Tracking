@@ -45,7 +45,7 @@ void OnStart()
    }
 
    FileWriteString(fh,
-      "time\tepoch_ms\tcurrency\tcountry\timportance\tevent\tactual\tforecast\tprevious\tevent_id\tsource_url\tevent_code\r\n");
+      "time\tepoch_ms\tcurrency\tcountry\timportance\tevent\tactual\tforecast\tprevious\tevent_id\tsource_url\tevent_code\tunit\tmultiplier\tdigits\tcurrency_symbol\r\n");
 
    int written = 0;
    for(int i = 0; i < n; i++)
@@ -56,12 +56,14 @@ void OnStart()
 
       string ccy  = "";
       string ccode = "";
+      string csym = "";
       for(int k = 0; k < nc; k++)
       {
          if(countries[k].id == ev.country_id)
          {
             ccy   = countries[k].currency;
             ccode = countries[k].code;
+            csym  = countries[k].currency_symbol;
             break;
          }
       }
@@ -93,7 +95,11 @@ void OnStart()
          ValStr(values[i].prev_value) + "\t" +
          IntegerToString((long)values[i].event_id) + "\t" +
          src + "\t" +
-         code + "\r\n");
+         code + "\t" +
+         EnumToString(ev.unit) + "\t" +
+         EnumToString(ev.multiplier) + "\t" +
+         IntegerToString((int)ev.digits) + "\t" +
+         csym + "\r\n");
       written++;
    }
 
