@@ -347,6 +347,16 @@ def adapted_calendar_marks(profile):
     return res
 
 
+def time_display_offset_sec(mode):
+    """显示钟 = 真实 UTC + offset：server=UTC+2(服务器)，local=GMT+8。"""
+    return 8 * 3600 if mode == "local" else 2 * 3600
+
+
+def pg_utc_offset(mode):
+    """给 pyqtgraph DateAxisItem.utcOffset 用：0.14 的符号是反的（UTC+2 要传 -7200，实测）。"""
+    return -time_display_offset_sec(mode)
+
+
 pg.setConfigOptions(antialias=True, background="k", foreground="w")
 
 DARK_QSS = """
@@ -1299,7 +1309,7 @@ class ChartWindow(QMdiSubWindow):
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.resize(780, 420)
 
-        axis = DragZoomDateAxis(orientation="bottom", utcOffset=2 * 3600)
+        axis = DragZoomDateAxis(orientation="bottom", utcOffset=-2 * 3600)
         y_axis = DragZoomPriceAxis(orientation="right")
         self.vb = DrawViewBox(symbol=symbol)
         self.plot = pg.PlotWidget(plotItem=DefaultViewPlotItem(axisItems={"bottom": axis, "right": y_axis}, viewBox=self.vb, default_view_fn=self.default_view))
@@ -1746,7 +1756,8 @@ class ChartWindow(QMdiSubWindow):
             self.h_line.setPos(mouse.y())
             self.v_line.setVisible(True)
             self.h_line.setVisible(True)
-            t = datetime.fromtimestamp(mouse.x(), tz=timezone(timedelta(hours=2)))
+            off = time_display_offset_sec(getattr(self, "_time_mode", "server"))
+            t = datetime.fromtimestamp(mouse.x() + off, tz=timezone.utc)
             self.cross_label.setText(f"{mouse.y():.2f}  {t.strftime('%H:%M:%S')}")
             self.cross_label.setPos(mouse.x(), mouse.y())
             self.cross_label.setVisible(True)
@@ -1754,6 +1765,20 @@ class ChartWindow(QMdiSubWindow):
             self.v_line.setVisible(False)
             self.h_line.setVisible(False)
             self.cross_label.setVisible(False)
+
+    def apply_time_mode(self, mode=None):
+        """按「个性化 → 时间显示」刷新 x 轴刻度（server=UTC+2 / local=GMT+8）。"""
+        try:
+            if mode is None:
+                mw = getattr(self, "_mainwin", None)
+                mode = getattr(mw, "time_mode", getattr(self, "_time_mode", "server"))
+            self._time_mode = "local" if mode == "local" else "server"
+            ax = self.plot.getPlotItem().getAxis("bottom")
+            ax.utcOffset = pg_utc_offset(self._time_mode)   # pyqtgraph 0.14 符号相反
+            ax.picture = None      # 让 axis 重新生成刻度
+            ax.update()
+        except Exception:
+            pass
 
     def default_view(self):
         vb = self.plot.getPlotItem().vb
@@ -2424,7 +2449,7 @@ class ReplayChartWindow(QMdiSubWindow):
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.resize(780, 420)
         self.setStyleSheet("QMdiSubWindow { border: 2px solid #ff9800; }")
-        axis = DragZoomDateAxis(orientation="bottom", utcOffset=2 * 3600)
+        axis = DragZoomDateAxis(orientation="bottom", utcOffset=-2 * 3600)
         y_axis = DragZoomPriceAxis(orientation="right")
         self.vb = DrawViewBox(symbol=engine.symbol)
         self.plot = pg.PlotWidget(plotItem=pg.PlotItem(axisItems={"bottom": axis, "right": y_axis}, viewBox=self.vb))
@@ -2576,7 +2601,8 @@ class ReplayChartWindow(QMdiSubWindow):
             self.h_line.setPos(mouse.y())
             self.v_line.setVisible(True)
             self.h_line.setVisible(True)
-            t = datetime.fromtimestamp(mouse.x(), tz=timezone(timedelta(hours=2)))
+            off = time_display_offset_sec(getattr(self, "_time_mode", "server"))
+            t = datetime.fromtimestamp(mouse.x() + off, tz=timezone.utc)
             self.cross_label.setText(f"{mouse.y():.2f}  {t.strftime('%H:%M:%S')}")
             self.cross_label.setPos(mouse.x(), mouse.y())
             self.cross_label.setVisible(True)
@@ -2584,6 +2610,20 @@ class ReplayChartWindow(QMdiSubWindow):
             self.v_line.setVisible(False)
             self.h_line.setVisible(False)
             self.cross_label.setVisible(False)
+
+    def apply_time_mode(self, mode=None):
+        """回放窗口的 x 轴/adjust 时间显示（server=UTC+2 / local=GMT+8）。"""
+        try:
+            if mode is None:
+                mw = getattr(self, "_mainwin", None)
+                mode = getattr(mw, "time_mode", getattr(self, "_time_mode", "server"))
+            self._time_mode = "local" if mode == "local" else "server"
+            ax = self.plot.getPlotItem().getAxis("bottom")
+            ax.utcOffset = pg_utc_offset(self._time_mode)
+            ax.picture = None
+            ax.update()
+        except Exception:
+            pass
 
     def _double_volume(self):
         self.volume_spin.setValue(self.volume_spin.value() * 2)
@@ -3149,6 +3189,7 @@ class MainWindow(QMainWindow):
         self.restore_layout()
         self._refresh_replay_symbols()
         self._apply_time_mode_ui()
+        self._apply_time_axes()
         self._reload_calendar()
 
         self.pos_panel_timer = QTimer(self)
@@ -3646,7 +3687,30 @@ class MainWindow(QMainWindow):
     def _set_time_mode(self, mode):
         self.time_mode = "local" if mode == "local" else "server"
         self._apply_time_mode_ui()
+        self._apply_time_axes()
         self._refresh_calendar()
+
+    def _apply_time_axes(self):
+        """把「时间显示」模式应用到所有时间轴（品种窗口 / 回放 / 盈亏图表）+ 十字线时间。"""
+        try:
+            ax = getattr(self, "eq_axis", None)
+            if ax is not None:
+                ax.utcOffset = pg_utc_offset(self.time_mode)
+                ax.picture = None
+                ax.update()
+        except Exception:
+            pass
+        for cw in list(getattr(self, "charts", {}).values()):
+            try:
+                cw.apply_time_mode(self.time_mode)
+            except Exception:
+                pass
+        rc = getattr(self, "replay_chart", None)
+        if rc is not None:
+            try:
+                rc.apply_time_mode(self.time_mode)
+            except Exception:
+                pass
 
     def _apply_time_mode_ui(self):
         try:
@@ -4141,7 +4205,8 @@ class MainWindow(QMainWindow):
         self.equity_pnl_label.setContentsMargins(6, 2, 6, 2)
         self.equity_pnl_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         eq_lay.addWidget(self.equity_pnl_label)
-        eq_axis = pg.DateAxisItem(orientation="bottom", utcOffset=2 * 3600)
+        eq_axis = pg.DateAxisItem(orientation="bottom", utcOffset=-2 * 3600)
+        self.eq_axis = eq_axis   # 给「个性化 → 时间显示」切换用
         self.equity_plot = pg.PlotWidget(axisItems={"bottom": eq_axis})
         self.equity_plot.setBackground("#0d0d0d")
         self.equity_plot.setLabel("left", "净值")
@@ -4246,6 +4311,7 @@ class MainWindow(QMainWindow):
                          volume=self._volume_for(symbol),
                          on_volume_changed=lambda v, sym=symbol: self._remember_volume(sym, v))
         cw._mainwin = self
+        cw.apply_time_mode(self.time_mode)
         cw.destroyed.connect(lambda *args, sym=symbol: self.charts.pop(sym, None))
         self.mdi.addSubWindow(cw)
         cw.show()
@@ -4853,6 +4919,7 @@ class MainWindow(QMainWindow):
             volume=self._volume_for(symbol),
             on_volume_changed=lambda v, sym=symbol: self._remember_volume(sym, v))
         self.replay_chart._mainwin = self
+        self.replay_chart.apply_time_mode(self.time_mode)
         self.mdi.addSubWindow(self.replay_chart)
         self.replay_chart.on_close = self._on_replay_chart_destroyed
         self.replay_chart.show()
