@@ -2533,6 +2533,15 @@ class ReplayChartWindow(QMdiSubWindow):
         self.width_cb = QCheckBox("活跃度线宽")
         self.width_cb.toggled.connect(self._toggle_activity_width)
         strip_lay.addWidget(self.width_cb)
+        self.cal_cb = QCheckBox("启动财经日历" if engine.symbol in CAL_ADAPT else "无财经日历")
+        if engine.symbol in CAL_ADAPT:
+            self.cal_cb.setChecked(True)          # 默认开（和普通品种窗口一致）
+            self.cal_cb.setToolTip("在回放图上该品种已适配的关键财经消息位置画红色虚线 + 名称（默认开）")
+            self.cal_cb.toggled.connect(self._toggle_cal_marks)
+        else:
+            self.cal_cb.setEnabled(False)
+            self.cal_cb.setToolTip("该品种还没有专属适配")
+        strip_lay.addWidget(self.cal_cb)
         strip_lay.addStretch(1)
         container_lay.addWidget(strip)
         container_lay.addWidget(self.plot)
@@ -2587,10 +2596,17 @@ class ReplayChartWindow(QMdiSubWindow):
         self._density_full_counts = None
         self._act_curve = None
         self._act_pt_bucket = None
+        # 专属关键财经消息的提醒线（和普通品种窗口一致）
+        self.cal_mark_item = CalendarMarkItem()
+        self.plot.addItem(self.cal_mark_item, ignoreBounds=True)
+        self._cal_label_items = []
+        self._cal_label_key = None
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_density_range_changed)
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_arrow_range_changed)
+        self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_replay_range_changed)
         self.plot.getPlotItem().vb.sigResized.connect(lambda *args: self._update_axis_tags())
         self.refresh()
+        self._refresh_cal_marks()
 
     def _on_mouse_moved(self, evt):
         pos = evt[0]
@@ -2622,6 +2638,60 @@ class ReplayChartWindow(QMdiSubWindow):
             ax.utcOffset = pg_utc_offset(self._time_mode)
             ax.picture = None
             ax.update()
+        except Exception:
+            pass
+
+    def _on_replay_range_changed(self, *args):
+        self._refresh_cal_marks()
+
+    def _toggle_cal_marks(self, on=True):
+        """「启动财经日历」勾选框：显示/隐藏回放图上的专属关键消息红色虚线。"""
+        self._cal_label_key = None
+        self._refresh_cal_marks()
+
+    def _clear_cal_labels(self):
+        for _x, it in getattr(self, "_cal_label_items", []):
+            try:
+                self.plot.removeItem(it)
+            except Exception:
+                pass
+        self._cal_label_items = []
+        self._cal_label_key = None
+
+    def _refresh_cal_marks(self):
+        """专属关键财经消息 → 红色竖虚线（只画视野内）+ 顶部名称标签（回放窗口）。"""
+        try:
+            cb = getattr(self, "cal_cb", None)
+            if cb is None or not cb.isEnabled() or not cb.isChecked():
+                self.cal_mark_item.clear()
+                self._clear_cal_labels()
+                return
+            evs = adapted_calendar_marks(self.engine.symbol)
+            if not evs:
+                self.cal_mark_item.clear()
+                self._clear_cal_labels()
+                return
+            xs = np.array([a for a, _ in evs], dtype=np.float64)
+            self.cal_mark_item.set_data(xs)
+            vb = self.plot.getPlotItem().vb
+            x0, x1 = vb.viewRange()[0]
+            i0 = int(np.searchsorted(xs, x0))
+            i1 = int(np.searchsorted(xs, x1))
+            key = (i0, i1)
+            if key != getattr(self, "_cal_label_key", None):
+                self._clear_cal_labels()
+                self._cal_label_key = key
+                if 0 < i1 - i0 <= 30:
+                    ytop = vb.viewRange()[1][1]
+                    for i in range(i0, i1):
+                        it = pg.TextItem(evs[i][1], color="#ff5252", anchor=(0, 0))
+                        it.setZValue(1.9)
+                        self.plot.addItem(it, ignoreBounds=True)
+                        it.setPos(float(xs[i]), ytop)
+                        self._cal_label_items.append((float(xs[i]), it))
+            ytop = vb.viewRange()[1][1]
+            for x, it in getattr(self, "_cal_label_items", []):
+                it.setPos(x, ytop)
         except Exception:
             pass
 
