@@ -485,7 +485,7 @@ class DrawRect(QGraphicsRectItem):
 
 
 class DrawViewBox(pg.ViewBox):
-    """支持矩形画图的 ViewBox：点按起点、拖动松手为终点，淡黄色半透明填充，按天保存。"""
+    """支持矩形画图的 ViewBox：点按起点、拖动松手为终点，淡黄色半透明填充；按品种长期保存（不再按天清除）。"""
     RECT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chart_rects.json")
 
     def __init__(self, *args, symbol=None, **kwargs):
@@ -497,8 +497,35 @@ class DrawViewBox(pg.ViewBox):
         self.rect_items = []
         self.load_rects()
 
-    def _date_key(self):
-        return datetime.now(timezone(timedelta(hours=2))).strftime("%Y-%m-%d")
+    @staticmethod
+    def _merge_rects(data):
+        """把矩形数据归一成 {symbol: [rect,...]}；兼容旧版「按日期」结构（全部合并、去重）。"""
+        merged = {}
+        for k, v in (data or {}).items():
+            if isinstance(v, list):      # 新格式：symbol -> [rect, ...]
+                merged.setdefault(k, []).extend(v)
+        for k, v in (data or {}).items():
+            if isinstance(v, dict):      # 旧格式：date -> {symbol: [rect, ...]}
+                for sym, rs in v.items():
+                    if isinstance(rs, list):
+                        merged.setdefault(sym, []).extend(rs)
+        out = {}
+        for sym, rs in merged.items():
+            seen = set()
+            lst = []
+            for r in rs:
+                try:
+                    key = (round(float(r.get("x", 0)), 3), round(float(r.get("y", 0)), 3),
+                           round(float(r.get("w", 0)), 1), round(float(r.get("h", 0)), 3),
+                           bool(r.get("infinite", False)))
+                except Exception:
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+                lst.append(r)
+            out[sym] = lst
+        return out
 
     def _read_rects_file(self):
         if not os.path.exists(self.RECT_FILE):
@@ -510,15 +537,13 @@ class DrawViewBox(pg.ViewBox):
             return {}
 
     def _save_rects(self):
-        data = self._read_rects_file()
-        key = self._date_key()
-        data.setdefault(key, {})
+        data = self._merge_rects(self._read_rects_file())
         rects = []
         for r in self.rect_items:
             rect = r.rect()
             rects.append({"x": rect.left(), "y": rect.top(), "w": rect.width(),
                           "h": rect.height(), "infinite": r.infinite})
-        data[key][self.symbol] = rects
+        data[self.symbol] = rects
         try:
             with open(self.RECT_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -526,9 +551,8 @@ class DrawViewBox(pg.ViewBox):
             pass
 
     def load_rects(self):
-        data = self._read_rects_file()
-        key = self._date_key()
-        for d in data.get(key, {}).get(self.symbol, []):
+        data = self._merge_rects(self._read_rects_file())
+        for d in data.get(self.symbol, []):
             try:
                 w = d.get("w", 0)
                 h = d.get("h", 0)
@@ -1107,6 +1131,7 @@ class ChartWindow(QMdiSubWindow):
         self.hist_ticks = None    # 历史 tick 价格路径（LOD0）：{"t","p"}，t 为服务器毫秒
         self._hist_lod = None     # 当前历史 LOD：0=tick, 1=M1, 2=M5, 3=M15
         self._hist_cover = None   # 已加载的历史窗口 (ms0, ms1)
+        self.lod_mode = "auto"    # LOD 下拉：auto=按缩放自动；0..3=固定只显示该级别
         self.setWindowTitle(symbol)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.resize(780, 420)
@@ -1224,6 +1249,16 @@ class ChartWindow(QMdiSubWindow):
         self.width_cb = QCheckBox("活跃度线宽")
         self.width_cb.toggled.connect(self._toggle_activity_width)
         strip_lay.addWidget(self.width_cb)
+        strip_lay.addWidget(QLabel("LOD"))
+        self.lod_combo = QComboBox()
+        self.lod_combo.addItem("自动", "auto")
+        self.lod_combo.addItem("LOD0 tick", 0)
+        self.lod_combo.addItem("LOD1 M1", 1)
+        self.lod_combo.addItem("LOD2 M5", 2)
+        self.lod_combo.addItem("LOD3 M15", 3)
+        self.lod_combo.setToolTip("自动 = 按缩放切换级别（默认）；选了固定级别 → 整张图只显示该级别（当天也一样）")
+        self.lod_combo.currentIndexChanged.connect(self._on_lod_mode_changed)
+        strip_lay.addWidget(self.lod_combo)
         strip_lay.addStretch(1)
         container_lay.addWidget(strip)
         container_lay.addWidget(self.plot)
@@ -1349,18 +1384,32 @@ class ChartWindow(QMdiSubWindow):
             today0 = self._server_midnight_ms()
             ms0 = int(x0 * 1000) + SERVER_OFFSET_MS
             ms1 = int(x1 * 1000) + SERVER_OFFSET_MS
-            if ms0 >= today0 or ms1 <= ms0:
-                self._clear_hist_display()
+            if ms1 <= ms0:
                 return
-            if ms1 > today0:
-                ms1 = today0
-            lod = self._pick_hist_lod(span)
+            mode = getattr(self, "lod_mode", "auto")
+            fixed = (mode != "auto")
+            if not fixed:
+                # 自动：当天始终 tick；只有视野进了今天以前才需要历史图层
+                if ms0 >= today0:
+                    self._clear_hist_display()
+                    return
+                lod = self._pick_hist_lod(span)
+                tgt0, tgt1 = ms0, min(ms1, today0)
+            else:
+                # 固定级别：整个可见范围（含当天）统一用这一级
+                lod = int(mode)
+                now_ms = int(time.time() * 1000) + SERVER_OFFSET_MS
+                tgt0, tgt1 = ms0, min(ms1, now_ms)
             # 前后各留 50% 缓冲（少重复请求），仍然只取「当前窗口附近」的数据
             pad_ms = int(max(span * 0.5, 600) * 1000)
-            req0 = max(0, ms0 - pad_ms)
-            req1 = min(today0, ms1 + pad_ms)
+            req0 = max(0, tgt0 - pad_ms)
+            req1 = tgt1 + pad_ms
+            if not fixed:
+                req1 = min(req1, today0)
+            else:
+                req1 = min(req1, int(time.time() * 1000) + SERVER_OFFSET_MS + 60000)
             cov = self._hist_cover
-            if (not force) and lod == self._hist_lod and cov is not None and cov[0] <= ms0 and cov[1] >= ms1:
+            if (not force) and lod == self._hist_lod and cov is not None and cov[0] <= tgt0 and cov[1] >= tgt1:
                 return   # 已覆盖当前视野，不重复拉数据
             d0 = datetime.fromtimestamp(req0 / 1000.0, tz=timezone.utc)
             d1 = datetime.fromtimestamp(req1 / 1000.0, tz=timezone.utc)
@@ -1399,6 +1448,7 @@ class ChartWindow(QMdiSubWindow):
                                               bar_sec=tf * 60.0)
             self._hist_lod = lod
             self._hist_cover = (req0, req1)
+            self._apply_today_curve_visibility()
             self._update_title()
         except Exception:
             pass
@@ -1414,11 +1464,12 @@ class ChartWindow(QMdiSubWindow):
             else:
                 title = self.symbol
             lod = getattr(self, "_hist_lod", None)
+            tag = "历史" if getattr(self, "lod_mode", "auto") == "auto" else "固定"
             if lod == 0 and self.hist_ticks is not None and len(self.hist_ticks["t"]):
-                title += f"   ·   历史 LOD0 tick {len(self.hist_ticks['t'])}"
+                title += f"   ·   {tag} LOD0 tick {len(self.hist_ticks['t'])}"
             elif lod in (1, 2, 3) and self.hist is not None and len(self.hist["t"]):
                 name = {1: "M1", 2: "M5", 3: "M15"}[lod]
-                title += f"   ·   历史 LOD{lod} {name} {len(self.hist['t'])} 根"
+                title += f"   ·   {tag} LOD{lod} {name} {len(self.hist['t'])} 根"
             self.plot.setTitle(title)
         except Exception:
             pass
@@ -1496,6 +1547,7 @@ class ChartWindow(QMdiSubWindow):
                 self.bid_line.setVisible(True)
                 self.ask_line.setVisible(True)
         self._update_title()
+        self._apply_today_curve_visibility()
         if has_tick and self.density_cb.isChecked():
             self._compute_density_data()
             self._refresh_density_bars()
@@ -1676,7 +1728,26 @@ class ChartWindow(QMdiSubWindow):
             if getattr(self, "_act_curve", None) is not None:
                 self.plot.removeItem(self._act_curve)
                 self._act_curve = None
-            self.curve.setVisible(True)
+            self._apply_today_curve_visibility()
+
+    def _apply_today_curve_visibility(self):
+        """LOD 固定模式下隐藏当天 tick 曲线（整张图统一显示选定的级别）。"""
+        try:
+            auto = getattr(self, "lod_mode", "auto") == "auto"
+            self.curve.setVisible(bool(auto and not self.width_cb.isChecked()))
+        except Exception:
+            pass
+
+    def _on_lod_mode_changed(self, idx=0):
+        try:
+            d = self.lod_combo.currentData()
+            self.lod_mode = "auto" if d == "auto" else int(d)
+            self._hist_lod = None
+            self._hist_cover = None
+            self._apply_today_curve_visibility()
+            self._refresh_hist_view(force=True)
+        except Exception:
+            pass
 
     def _update_activity_curve(self):
         if not self.width_cb.isChecked() or self.times_msc is None or len(self.times_msc) < 2:
