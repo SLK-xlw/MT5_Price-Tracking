@@ -989,6 +989,7 @@ class ChartWindow(QMdiSubWindow):
         strip_lay.addWidget(self.short_only)
         self.rect_btn = QPushButton("画矩形")
         self.rect_btn.setCheckable(True)
+        self.rect_btn.setToolTip("点击开启/关闭画矩形（开启时按钮显示 ✓ 并变绿）")
         self.rect_btn.toggled.connect(self._toggle_rect_mode)
         strip_lay.addWidget(self.rect_btn)
         self.density_cb = QCheckBox("活跃度")
@@ -1197,6 +1198,14 @@ class ChartWindow(QMdiSubWindow):
 
     def _toggle_rect_mode(self, enabled):
         self.vb.set_draw_mode(enabled)
+        # 开启时按钮前加 ✓ 并高亮，明确表示已经在画矩形模式（再点一次退出）
+        self.rect_btn.setText("✓ 画矩形" if enabled else "画矩形")
+        if enabled:
+            self.rect_btn.setStyleSheet(
+                "QPushButton { background-color: #2e7d32; color: #ffffff; padding: 5px 14px; }"
+                "QPushButton:hover { background-color: #388e3c; }")
+        else:
+            self.rect_btn.setStyleSheet("")
 
     def _toggle_density(self, enabled):
         if enabled:
@@ -1800,6 +1809,7 @@ class ReplayChartWindow(QMdiSubWindow):
         strip_lay.addWidget(self.short_only)
         self.rect_btn = QPushButton("画矩形")
         self.rect_btn.setCheckable(True)
+        self.rect_btn.setToolTip("点击开启/关闭画矩形（开启时按钮显示 ✓ 并变绿）")
         self.rect_btn.toggled.connect(self._toggle_rect_mode)
         strip_lay.addWidget(self.rect_btn)
         self.density_cb = QCheckBox("活跃度")
@@ -1893,6 +1903,14 @@ class ReplayChartWindow(QMdiSubWindow):
 
     def _toggle_rect_mode(self, enabled):
         self.vb.set_draw_mode(enabled)
+        # 开启时按钮前加 ✓ 并高亮，明确表示已经在画矩形模式（再点一次退出）
+        self.rect_btn.setText("✓ 画矩形" if enabled else "画矩形")
+        if enabled:
+            self.rect_btn.setStyleSheet(
+                "QPushButton { background-color: #2e7d32; color: #ffffff; padding: 5px 14px; }"
+                "QPushButton:hover { background-color: #388e3c; }")
+        else:
+            self.rect_btn.setStyleSheet("")
 
     def _toggle_density(self, enabled):
         if enabled:
