@@ -36,13 +36,16 @@ class PaperOrder:
 class PaperAccount:
     """纸面账户：资金、持仓、挂单、滑点、延迟、盈亏。"""
 
-    def __init__(self, capital=10000.0, leverage=100.0, slippage=0.0, latency_ms=0, contract_size=1.0):
+    def __init__(self, capital=10000.0, leverage=100.0, slippage=0.0, latency_ms=0, contract_size=1.0,
+                 liquidation_pct=0.0):
         self.initial_capital = capital
         self.balance = capital
         self.leverage = leverage
         self.slippage = slippage
         self.latency_ms = latency_ms
         self.contract_size = contract_size
+        self.liquidation_pct = liquidation_pct   # 资金保险值(%)：浮亏 ≥ 余额×该% → 强制平仓（0=不启用）
+        self.liquidation_events = []             # [(time_ms, mid, 触发时浮亏)]
         self.positions = []
         self.orders = []
         self.deals = []
@@ -133,8 +136,13 @@ class PaperAccount:
 
     # ---------- 每 tick 处理 ----------
     def on_tick(self, symbol, time_ms, bid, ask):
-        """推进一个 tick：执行延迟市价单 → 触发挂单 → 触发止盈止损。"""
-        if not self.pending_market and not self.orders and not any(p.sl or p.tp for p in self.positions):
+        """推进一个 tick：执行延迟市价单 → 触发挂单 → 触发止盈止损 → 资金保险值强平。"""
+        try:
+            lpct = float(self.liquidation_pct or 0.0)
+        except Exception:
+            lpct = 0.0
+        if (not self.pending_market and not self.orders and not any(p.sl or p.tp for p in self.positions)
+                and not (lpct > 0 and self.positions)):
             return []
         mid = (bid + ask) / 2.0
         events = []
@@ -166,6 +174,13 @@ class PaperAccount:
                 self.deals.append((p, exit_price, profit, time_ms))
                 self.positions.remove(p)
                 events.append(("sl" if hit_sl else "tp", p, exit_price))
+        # 资金保险值：浮亏超过当前余额的 X% → 强制平仓（全部持仓）
+        if lpct > 0 and self.positions:
+            floating = self.floating(mid)
+            if floating < 0 and (-floating) >= self.balance * lpct / 100.0:
+                self.liquidation_events.append((int(time_ms), mid, floating))
+                self.close_all(mid, time_ms)
+                events.append(("liquidation", floating, mid))
         return events
 
     # ---------- 净值 / 浮盈 ----------

@@ -3621,8 +3621,17 @@ class MainWindow(QMainWindow):
         self.replay_capital.setFixedWidth(110)
         self.replay_leverage = QDoubleSpinBox()
         self.replay_leverage.setRange(1, 1000)
-        self.replay_leverage.setValue(100.0)
+        self.replay_leverage.setValue(50.0)   # 默认杠杆 1:50
         self.replay_leverage.setFixedWidth(80)
+        self.replay_leverage.setToolTip("回放账户的杠杆（默认 1:50）")
+        self.replay_liquidation = QDoubleSpinBox()
+        self.replay_liquidation.setRange(0, 100)
+        self.replay_liquidation.setDecimals(0)
+        self.replay_liquidation.setSingleStep(5)
+        self.replay_liquidation.setValue(50.0)   # 默认资金保险值 50%
+        self.replay_liquidation.setSuffix(" %")
+        self.replay_liquidation.setFixedWidth(80)
+        self.replay_liquidation.setToolTip("资金保险值：浮亏 ≥ 当前余额的该比例 → 强制平仓（0 = 不启用）")
         self.replay_slippage = QDoubleSpinBox()
         self.replay_slippage.setRange(0, 1000)
         self.replay_slippage.setDecimals(1)
@@ -3635,6 +3644,7 @@ class MainWindow(QMainWindow):
         form.addRow("日期", self.replay_date)
         form.addRow("初始资金", self.replay_capital)
         form.addRow("杠杆", self.replay_leverage)
+        form.addRow("强平保险值", self.replay_liquidation)
         form.addRow("滑点(点)", self.replay_slippage)
         form.addRow("延迟(ms)", self.replay_latency)
         left.addLayout(form)
@@ -3761,12 +3771,34 @@ class MainWindow(QMainWindow):
             self.replay_chart.refresh()
         acc = eng.account
         mid = eng.current_mid()
+        self._maybe_report_liquidation(acc)
         t = datetime.fromtimestamp((eng.current_time_ms() - SERVER_OFFSET_MS) / 1000.0, tz=timezone.utc)
         self.replay_status.setText(
             f"{t.strftime('%H:%M:%S')}  价格 {mid:.2f}  净值 {acc.equity(mid):.2f}  "
             f"浮盈 {acc.floating(mid):+.2f}  持仓 {len(acc.positions)}  [{eng.idx + 1}/{eng.n}]"
         )
         self._refresh_panels()
+
+    def _maybe_report_liquidation(self, acc):
+        """刚刚发生了资金保险值强平 → 状态栏提示一次。"""
+        try:
+            ev = getattr(acc, "liquidation_events", None) or []
+            n = len(ev)
+            seen = getattr(self, "_liq_seen", 0)
+            if n < seen:          # 回退/重建后事件数变少，静默对齐
+                self._liq_seen = n
+                return
+            if n > seen:
+                self._liq_seen = n
+                _t, _mid, fl = ev[-1]
+                try:
+                    pct = float(self.replay_liquidation.value())
+                except Exception:
+                    pct = 0.0
+                self.statusBar().showMessage(
+                    f"⚠ 触发资金保险值：浮亏 {fl:.2f} 超过余额的 {pct:.0f}% → 已强制平仓", 8000)
+        except Exception:
+            pass
 
     def _on_replay_step(self, direction):
         if self._text_input_focused():
@@ -3800,9 +3832,11 @@ class MainWindow(QMainWindow):
                 slippage=self.replay_slippage.value(),
                 latency_ms=self.replay_latency.value(),
                 contract_size=contract_size,
+                liquidation_pct=self.replay_liquidation.value(),
             )
 
         self.replay_engine = ReplayEngine(symbol, tm, bid, ask, make_account)
+        self._liq_seen = 0
         self.simulation_mode = True
         self.replay_chart = ReplayChartWindow(
             self.replay_engine,
@@ -3883,6 +3917,7 @@ class MainWindow(QMainWindow):
         self.replay_slider.blockSignals(False)
         mid = eng.current_mid()
         acc = eng.account
+        self._maybe_report_liquidation(acc)
         t = datetime.fromtimestamp((eng.current_time_ms() - SERVER_OFFSET_MS) / 1000.0, tz=timezone.utc)
         self.replay_status.setText(
             f"{t.strftime('%H:%M:%S')}  价格 {mid:.2f}  净值 {acc.equity(mid):.2f}  "
@@ -3919,6 +3954,7 @@ class MainWindow(QMainWindow):
         if eng is None:
             return
         eng.rebuild(eng.idx)
+        self._liq_seen = len(getattr(eng.account, "liquidation_events", None) or [])
         self._reset_replay_anchor()
         self._update_range_indicators()
         self._update_equity_curve()
