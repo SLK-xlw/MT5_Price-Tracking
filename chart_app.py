@@ -19,7 +19,7 @@ from datetime import datetime, timezone, timedelta
 import numpy as np
 
 from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate, QPointF, QEvent, QPoint, QUrl
-from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen, QPolygonF, QCursor, QDesktopServices
+from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen, QPolygonF, QCursor, QDesktopServices, QBrush
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QListWidget, QPushButton, QMdiArea, QMdiSubWindow, QDockWidget, QToolBar,
@@ -40,7 +40,10 @@ STATUS_MS = 3000
 SERVER_OFFSET_MS = 2 * 3600 * 1000   # 服务器时区偏移（UTC+2）：time_msc 比真实 UTC 快 2 小时
 DEFAULT_VOLUME = 0.01                 # 执行手数
 DEFAULT_VIEW_SECONDS = 3600           # 默认视图：最近 1 小时
-INITIAL_DAYS = 1                      # 打开时先加载最近 1 天
+INITIAL_DAYS = 1                      # 打开时先加载最近 1 天（tick，仅当天）
+HIST_M1_DAYS_FIRST = 30               # 历史：打开时先加载最近 30 天的 M1 K 线
+HIST_M1_DAYS_STEP = 30                # 历史：往左滚/缩小再补 30 天
+HIST_M1_DAYS_MAX = 730                # 历史：最多补到 730 天
 EQUITY_WINDOW = 3600                  # 资金曲线副图跟随窗口：最近 1 小时
 LAYOUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chart_layout.json")
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -950,6 +953,97 @@ class PositionArrowItem(pg.GraphicsObject):
             ]))
 
 
+class CandleItem(pg.GraphicsObject):
+    """LOD 历史 K 线：视野内根数 ≤ MAX_CANDLES 画蜡烛（影线+实体），太密则退化画收盘价折线。"""
+
+    MAX_CANDLES = 1500
+    UP = QColor("#26a69a")
+    DOWN = QColor("#ef5350")
+
+    def __init__(self):
+        super().__init__()
+        self._t = None
+        self._o = self._h = self._l = self._c = None
+        self._bounds = QRectF()
+        self.setZValue(-1)
+
+    def clear(self):
+        self._t = None
+        self._bounds = QRectF()
+        self.prepareGeometryChange()
+        self.update()
+
+    def set_data(self, t, o, h, l, c):
+        self._t = np.asarray(t, dtype=np.float64)
+        self._o = np.asarray(o, dtype=np.float64)
+        self._h = np.asarray(h, dtype=np.float64)
+        self._l = np.asarray(l, dtype=np.float64)
+        self._c = np.asarray(c, dtype=np.float64)
+        if len(self._t):
+            x0 = float(self._t[0]) - 60.0
+            x1 = float(self._t[-1]) + 60.0
+            y0 = float(np.nanmin(self._l))
+            y1 = float(np.nanmax(self._h))
+            self._bounds = QRectF(x0, y0, max(x1 - x0, 1.0), max(y1 - y0, 1e-9))
+        else:
+            self._bounds = QRectF()
+        self.prepareGeometryChange()
+        self.update()
+
+    def boundingRect(self):
+        return self._bounds
+
+    def paint(self, p, *args):
+        t = self._t
+        if t is None or len(t) == 0:
+            return
+        vb = self.getViewBox()
+        if vb is None:
+            i0, i1, wpx = 0, len(t), 1.0
+        else:
+            xr = vb.viewRange()[0]
+            i0 = max(0, int(np.searchsorted(t, xr[0], side="left")) - 1)
+            i1 = min(len(t), int(np.searchsorted(t, xr[1], side="right")) + 1)
+            try:
+                wpx = float(vb.viewPixelSize()[0])
+            except Exception:
+                wpx = 1.0
+        n = i1 - i0
+        if n <= 0:
+            return
+        if n > self.MAX_CANDLES:
+            # 太密：只画收盘价折线（一根 QPainterPath，很快）
+            step = max(1, n // 4000)
+            path = pg.arrayToQPath(t[i0:i1:step], self._c[i0:i1:step], finiteCheck=False)
+            pen = QPen(self.UP)
+            pen.setCosmetic(True)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+            return
+        # 蜡烛：实体约 7 像素宽（随缩放变），最宽不超过一根 K 的 70%（42 秒）
+        bw = min(max(wpx * 7.0, 0.5), 42.0)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        for i in range(i0, i1):
+            o = float(self._o[i])
+            h = float(self._h[i])
+            l = float(self._l[i])
+            c = float(self._c[i])
+            col = self.UP if c >= o else self.DOWN
+            pen = QPen(col)
+            pen.setCosmetic(True)
+            p.setPen(pen)
+            x = float(t[i])
+            p.drawLine(QPointF(x, l), QPointF(x, h))
+            top = max(o, c)
+            bot = min(o, c)
+            p.setBrush(QBrush(col))
+            if top - bot > 0:
+                p.drawRect(QRectF(x - bw / 2.0, bot, bw, top - bot))
+            else:
+                p.drawLine(QPointF(x - bw / 2.0, c), QPointF(x + bw / 2.0, c))
+
+
 class ChartWindow(QMdiSubWindow):
     """单个品种的纯价格路径子窗口（缩放/平移由 pyqtgraph 内置）。"""
 
@@ -1007,6 +1101,7 @@ class ChartWindow(QMdiSubWindow):
         self.last_bid = None
         self.last_ask = None
         self._backfilling = False
+        self.hist = None          # M1 历史（今天以前）：{"t","o","h","l","c"}，t 为服务器秒
         self.setWindowTitle(symbol)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.resize(780, 420)
@@ -1025,6 +1120,9 @@ class ChartWindow(QMdiSubWindow):
         self.curve = self.plot.plot([], [], pen=pg.mkPen("#4da6ff", width=1))
         self.curve.setDownsampling(auto=True, method="peak")
         self.curve.setClipToView(True)
+        # 历史 K 线（LOD）：今天以前的 M1 蜡烛/折线，画在 tick 路径下面
+        self.candle_item = CandleItem()
+        self.plot.addItem(self.candle_item)
         # 实时最佳买卖线：买价(bid) 青 / 卖价(ask) 橙
         self.bid_line = pg.InfiniteLine(angle=0, pen=pg.mkPen(QColor(0, 229, 255, 128), width=2))
         self.ask_line = pg.InfiniteLine(angle=0, pen=pg.mkPen(QColor(255, 145, 0, 128), width=2))
@@ -1182,9 +1280,52 @@ class ChartWindow(QMdiSubWindow):
             self.last_bid = None
             self.last_ask = None
             self.plot.setTitle(f"{self.symbol} 加载失败: {e}")
-        self.redraw()
-        self.refresh_day_separators()
-        self.default_view()
+        # 历史（今天以前）：M1 K 线（轻量）；今天仍用 tick 价格路径
+        self._load_m1_history(self._server_midnight(), HIST_M1_DAYS_FIRST)
+        self._backfilling = True
+        try:
+            self.redraw()
+            self.refresh_day_separators()
+            self.default_view()
+        finally:
+            self._backfilling = False
+        self._update_separator_visibility()
+
+    @staticmethod
+    def _server_midnight():
+        """服务器墙钟的今天 0 点（用 UTC 包住墙钟值，和 copy_*_range 的时间约定一致）。"""
+        now = datetime.now(timezone.utc) + timedelta(milliseconds=SERVER_OFFSET_MS)
+        return datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+
+    def _load_m1_history(self, end_dt, days):
+        """拉 [end_dt-days, end_dt) 的 M1 K 线合并进 self.hist（按时间去重），返回新增根数。"""
+        try:
+            start_dt = end_dt - timedelta(days=days)
+            rates = self.manager.m1_rates(self.symbol, start_dt, end_dt)
+            if rates is None or len(rates) == 0:
+                return 0
+            t = rates["time"].astype(np.int64)
+            o = rates["open"].astype(np.float64)
+            h = rates["high"].astype(np.float64)
+            l = rates["low"].astype(np.float64)
+            c = rates["close"].astype(np.float64)
+            old = self.hist
+            if old is None or len(old.get("t", [])) == 0:
+                self.hist = {"t": t, "o": o, "h": h, "l": l, "c": c}
+                return len(t)
+            keep = t < old["t"][0]
+            if not keep.any():
+                return 0
+            self.hist = {
+                "t": np.concatenate([t[keep], old["t"]]),
+                "o": np.concatenate([o[keep], old["o"]]),
+                "h": np.concatenate([h[keep], old["h"]]),
+                "l": np.concatenate([l[keep], old["l"]]),
+                "c": np.concatenate([c[keep], old["c"]]),
+            }
+            return int(keep.sum())
+        except Exception:
+            return 0
 
     def poll(self):
         try:
@@ -1214,22 +1355,32 @@ class ChartWindow(QMdiSubWindow):
 
     # ---------- 绘制 ----------
     def redraw(self):
-        if self.times_msc is None or len(self.times_msc) == 0:
-            return
-        x = (self.times_msc - SERVER_OFFSET_MS) / 1000.0
-        y = self.prices
-        self.curve.setData(x, y)
-        if self.last_bid is not None and self.last_ask is not None:
-            self.bid_line.setPos(self.last_bid)
-            self.ask_line.setPos(self.last_ask)
-            self.bid_line.setVisible(True)
-            self.ask_line.setVisible(True)
-        quote = f"   买 {self.last_bid:.2f} / 卖 {self.last_ask:.2f}" if self.last_bid is not None else ""
-        self.plot.setTitle(f"{self.symbol}   {len(self.times_msc)} tick   最新 {y[-1]:.2f}{quote}")
-        if self.density_cb.isChecked():
+        has_tick = self.times_msc is not None and len(self.times_msc) > 0
+        if has_tick:
+            x = (self.times_msc - SERVER_OFFSET_MS) / 1000.0
+            y = self.prices
+            self.curve.setData(x, y)
+            if self.last_bid is not None and self.last_ask is not None:
+                self.bid_line.setPos(self.last_bid)
+                self.ask_line.setPos(self.last_ask)
+                self.bid_line.setVisible(True)
+                self.ask_line.setVisible(True)
+            quote = f"   买 {self.last_bid:.2f} / 卖 {self.last_ask:.2f}" if self.last_bid is not None else ""
+            title = f"{self.symbol}   {len(self.times_msc)} tick   最新 {y[-1]:.2f}{quote}"
+        else:
+            title = self.symbol
+        hist = self.hist
+        if hist is not None and len(hist.get("t", [])) > 0:
+            t = hist["t"].astype(np.float64) - SERVER_OFFSET_MS / 1000.0
+            self.candle_item.set_data(t, hist["o"], hist["h"], hist["l"], hist["c"])
+            title += f"   ·   M1 {len(hist['t'])} 根"
+        else:
+            self.candle_item.clear()
+        self.plot.setTitle(title)
+        if has_tick and self.density_cb.isChecked():
             self._compute_density_data()
             self._refresh_density_bars()
-        if self.width_cb.isChecked():
+        if has_tick and self.width_cb.isChecked():
             self._update_activity_curve()
 
     def _on_mouse_moved(self, evt):
@@ -1251,46 +1402,73 @@ class ChartWindow(QMdiSubWindow):
             self.cross_label.setVisible(False)
 
     def default_view(self):
-        if self.times_msc is None or len(self.times_msc) == 0:
-            return
-        last_t = (self.times_msc[-1] - SERVER_OFFSET_MS) / 1000.0
-        first_t = last_t - DEFAULT_VIEW_SECONDS
-        mask = (self.times_msc - SERVER_OFFSET_MS) / 1000.0 >= first_t
-        ys = self.prices[mask]
         vb = self.plot.getPlotItem().vb
+        if self.times_msc is not None and len(self.times_msc):
+            last_t = (self.times_msc[-1] - SERVER_OFFSET_MS) / 1000.0
+            first_t = last_t - DEFAULT_VIEW_SECONDS
+            mask = (self.times_msc - SERVER_OFFSET_MS) / 1000.0 >= first_t
+            ys = self.prices[mask]
+        elif self.hist is not None and len(self.hist.get("t", [])):
+            ht = self.hist["t"]
+            last_t = float(ht[-1]) - SERVER_OFFSET_MS / 1000.0
+            first_t = last_t - DEFAULT_VIEW_SECONDS
+            mask = (ht - SERVER_OFFSET_MS / 1000.0) >= first_t
+            ys = np.concatenate([self.hist["l"][mask], self.hist["h"][mask]])
+        else:
+            return
         vb.setXRange(first_t, last_t, padding=0.02)
         if len(ys):
-            ymin, ymax = float(ys.min()), float(ys.max())
+            ymin, ymax = float(np.nanmin(ys)), float(np.nanmax(ys))
             pad = (ymax - ymin) * 0.05 or ymax * 0.0005
             vb.setYRange(ymin - pad, ymax + pad, padding=0.02)
 
     def _on_range_changed(self):
-        if self.times_msc is None or len(self.times_msc) == 0 or self._backfilling:
+        if self._backfilling:
             return
-        xmin = self.plot.getPlotItem().vb.viewRange()[0][0]
-        earliest_t = (self.times_msc[0] - SERVER_OFFSET_MS) / 1000.0
-        if xmin < earliest_t:
-            self._backfill_previous()
+        try:
+            xmin = self.plot.getPlotItem().vb.viewRange()[0][0]
+            bounds = []
+            if self.hist is not None and len(self.hist.get("t", [])):
+                bounds.append(int(self.hist["t"][0]) * 1000)
+            if self.times_msc is not None and len(self.times_msc):
+                bounds.append(int(self.times_msc[0]))
+            if not bounds:
+                return
+            earliest_ms = min(bounds)
+            if xmin < (earliest_ms - SERVER_OFFSET_MS) / 1000.0:
+                self._backfill_history()
+            self._update_separator_visibility()
+        except Exception:
+            pass
 
-    def _backfill_previous(self):
+    def _update_separator_visibility(self):
+        """缩太远（>14 天）时隐藏每日竖虚线，免得满屏虚线；放大回来再显示。"""
+        try:
+            xr = self.plot.getPlotItem().vb.viewRange()[0]
+            show = bool((xr[1] - xr[0]) <= 14 * 86400)
+            for line in self.separator_lines:
+                line.setVisible(show)
+        except Exception:
+            pass
+
+    def _backfill_history(self):
+        """视野越过最左：再往前拉 30 天 M1 K 线（轻量，不再拉整天 tick）。"""
+        if self._backfilling:
+            return
         self._backfilling = True
         try:
-            earliest_ms = int(self.times_msc[0])
-            earliest_date = datetime.fromtimestamp(earliest_ms / 1000.0, tz=timezone.utc).date()
-            prev_date = earliest_date - timedelta(days=1)
-            ticks = self.manager.day_ticks(self.symbol, prev_date)
-            if ticks is None or len(ticks) == 0:
+            if self.hist is not None and len(self.hist.get("t", [])):
+                first_s = int(self.hist["t"][0])
+            elif self.times_msc is not None and len(self.times_msc):
+                first_s = int(self.times_msc[0]) // 1000
+            else:
                 return
-            tm = ticks["time_msc"].astype(np.int64)
-            bid = ticks["bid"].astype(np.float64)
-            ask = ticks["ask"].astype(np.float64)
-            mid = (bid + ask) / 2.0
-            keep = tm < earliest_ms
-            tm = tm[keep]
-            mid = mid[keep]
-            if len(tm):
-                self.times_msc = np.concatenate([tm, self.times_msc])
-                self.prices = np.concatenate([mid, self.prices])
+            end_dt = datetime.fromtimestamp((first_s // 86400) * 86400, tz=timezone.utc)
+            oldest = self._server_midnight() - timedelta(days=HIST_M1_DAYS_MAX)
+            if end_dt <= oldest:
+                return
+            added = self._load_m1_history(end_dt, HIST_M1_DAYS_STEP)
+            if added:
                 self.redraw()
                 self.refresh_day_separators()
         except Exception:
@@ -1731,10 +1909,17 @@ class ChartWindow(QMdiSubWindow):
         for line in self.separator_lines:
             self.plot.removeItem(line)
         self.separator_lines.clear()
-        if self.times_msc is None or len(self.times_msc) < 2:
+        lo = hi = None
+        if self.times_msc is not None and len(self.times_msc):
+            lo, hi = int(self.times_msc[0]), int(self.times_msc[-1])
+        if self.hist is not None and len(self.hist.get("t", [])):
+            h0, h1 = int(self.hist["t"][0]) * 1000, int(self.hist["t"][-1]) * 1000
+            lo = h0 if lo is None else min(lo, h0)
+            hi = h1 if hi is None else max(hi, h1)
+        if lo is None or hi is None:
             return
-        first_date = datetime.fromtimestamp(int(self.times_msc[0]) / 1000.0, tz=timezone.utc).date()
-        last_date = datetime.fromtimestamp(int(self.times_msc[-1]) / 1000.0, tz=timezone.utc).date()
+        first_date = datetime.fromtimestamp(lo / 1000.0, tz=timezone.utc).date()
+        last_date = datetime.fromtimestamp(hi / 1000.0, tz=timezone.utc).date()
         d = first_date + timedelta(days=1)
         while d <= last_date:
             x = datetime(d.year, d.month, d.day, tzinfo=timezone(timedelta(hours=2))).timestamp()
