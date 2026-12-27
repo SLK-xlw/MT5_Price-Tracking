@@ -180,11 +180,23 @@ python chart_app.py
 #### 在另一台电脑部署（朋友电脑）
 
 1. 装 Python（python.org 下载 64 位安装包，勾选 *Add python.exe to PATH*）；
-2. 装 Git for Windows（git-scm.com；clone 代码和软件内「检查更新」都要用）；
+2. 装 Git for Windows（git-scm.com；`git clone` 要用。**用 ZIP 下载 + `deploy.py` 的话可以不装 Git**，见下）；
 3. 装 MT5 终端并登录账户；
 4. 执行上面 4 条命令；
 5. 环境自检：`py check_env.py`（或 `python check_env.py`）——打印 Python 版本 / 路径、各依赖是否装好、git 版本；
 6. `py chart_app.py` 启动。
+
+#### ZIP 下载的副本：一键部署 / 更新（不用 git）
+
+从 GitHub 点「Download ZIP」得到的文件夹**没有 `.git`**，不能走 `git fetch/pull` —— 用仓库里的 **`deploy.py`**（独立部署/更新程序，随代码一起在 ZIP 里），它**只覆盖程序文件，保留本机数据**（`tick_data/`、`chart_layout.json`、`chart_rects.json`、`chart_update.json`、`chart_zip_version.json`）。**不需要装 Git**，只用 Python。
+
+- **最省事**：双击 **`deploy.bat`**（或在本目录 cmd 里 `py deploy.py`）→ 检查 GitHub 最新 main → 问你要不要更新 → 更新完提示重启 `chart_app.py`（`deploy.bat` 已处理中文编码，窗口最后会暂停留着看结果）；
+- **用本地 ZIP 更新**（朋友把新 ZIP 发过来 / 自己下载了新 ZIP）：把 ZIP **拖到 `deploy.bat` 上**，或 `py deploy.py --zip 新版.zip`；
+- `py deploy.py --check`：只检查有没有新版；`--deps`：更新后顺便 `pip install -r requirements.txt`；`--run`：更新完启动 `chart_app.py`；`--dir D:\xxx`：更新指定目录（默认 deploy.py 所在目录）；
+- **private 仓库的在线更新**需要 GitHub token（没有 token 就只会得到 404）：GitHub → Settings → Developer settings → Personal access tokens → **Fine-grained tokens** → 新建，只选这个仓库 → Repository permissions → **Contents: Read-only** → 复制 token，然后 `py deploy.py --token github_pat_xxx`（等价于手写 `chart_update.json`：`{"github_token": "github_pat_xxx"}`）。把仓库设为 public 就免 token；
+- **共享文件夹/本地有新版 ZIP**：在 `chart_update.json` 写 `{"zip_path": "D:\\共享\\MT5_Price-Tracking-main.zip"}` → 检查更新会比对这个 ZIP 的 sha256，不一样就显示「有新的更新」，点一下就用它更新（`deploy.py --check` 同样有效）；
+- **软件内「检查更新」对 ZIP 副本现在也能用**：没有 `.git`（或没装 git）时自动改用 `deploy.py` 的 ZIP 更新路径（读上面的 `chart_update.json`）；`git clone` 的副本照旧 `git fetch` / `git pull`；
+- 旧 ZIP 里还没有 `deploy.py` 的：先让作者发一份带 `deploy.py` + `deploy.bat` 的新 ZIP，解压覆盖到旧目录即可（旧数据文件没在 ZIP 里，不受影响），之后就能用上面这些方式更新了。
 
 **开发机实际环境**：Python 3.14.2 64 位（`F:\Python\python.exe`，`py` 默认指向它）、PySide6 6.12.1、pyqtgraph 0.14.0、numpy 2.4.1、pandas 2.3.3、MetaTrader5 5.0.5488。`requirements.txt` 写的是最低版本：PySide6>=6.6、pyqtgraph>=0.13、numpy>=1.26、pandas>=2.0、MetaTrader5>=5.0.45。
 
@@ -228,10 +240,11 @@ python chart_app.py
 - 标签页可**拖出**（拖出标签栏）变成独立窗口，或右击标签 →「脱离标签页」；独立窗口可拖到其它屏幕，右击窗口顶部工具条 →「复原（停靠回主窗口标签页）」；
 - 窗口布局保存修复：**标签页模式 / 自由窗口模式也跟着存**（`tabbed`）；自由窗口模式下各图的位置和大小存在 `charts`（标签页模式时子窗口几何都是铺满，不再用它覆盖自由布局——会记住上次的自由布局，切回来/重启后原样恢复）；等主窗口 show、布局稳定后才套用几何（避免 `_clamp_to_mdi` 在布局前把位置夹回 (0,0)）；**脱离标签页的独立窗口也保存**（`detached`，屏幕坐标，重启后照样是独立窗口）；当前激活的标签也记住（`active`）；旧版存档才做的 dock 迁移（回放/财经日历）加了版本判断，新版存档以用户自己拖的布局为准，不再被强行改回去；
 - `tick_data/`、`chart_rects.json`、`chart_layout.json` 属于本机数据 / 运行状态，未纳入 git，运行后自动生成（克隆后首次打开品种/回放时，会自动从本机 MT5 拉取当天 tick 数据）；
-- 顶栏「检查更新」按钮：启动后自动用 `git fetch` 检查 GitHub 有没有新提交——有则显示绿色「有新的更新」，点击就自动 `git pull --ff-only` 并询问是否立即重启生效；没有则显示「无更新」；之后每 10 分钟自动复查一次；
+- 顶栏「检查更新」按钮：启动后自动检查 GitHub 有没有新提交——**有 `.git` 的 clone 副本**用 `git fetch` 查，点击后 `git pull --ff-only`；**ZIP 下载的副本（没有 `.git`，或电脑没装 git）自动改用 `deploy.py` 的 ZIP 更新**（读 `chart_update.json`：`zip_path` / `github_token`，见「ZIP 下载的副本：一键部署 / 更新」）——有更新显示绿色「有新的更新」，点击就下载 ZIP 覆盖程序文件（保留本机数据）并询问是否立即重启生效；没有则显示「无更新」；之后每 10 分钟自动复查一次；
 
 ### 常见问题
 
 - **下单报 `CLIENT_DISABLES_AT`（10027）**：MT5 终端的「算法交易」开关没打开。请在终端顶部工具栏点「算法交易」按钮（打开后顶栏状态会正常显示 `连接 ✓`，否则显示 `⚠ 算法交易未开启`）。
-- **顶栏「检查更新」提示「未找到 git」**：电脑没装 Git（或不在 PATH 里）。cmd 运行 `winget install -e --id Git.Git` 安装后重启软件；或到 git-scm.com 下载 Git for Windows 安装。
-- **顶栏「检查更新」提示「该目录不是 git 仓库」**：多半是 ZIP 下载的（没有 `.git` 文件夹），或运行的不是 clone 下来的那个文件夹。请用 `git clone https://github.com/SLK-xlw/MT5_Price-Tracking.git` 重新获取，在 clone 出来的目录里运行 `py chart_app.py`（旧的 `tick_data/`、`chart_layout.json` 可以拷过去）。也可以在旧目录里修复：`git init` → `git remote add origin https://github.com/SLK-xlw/MT5_Price-Tracking.git` → `git fetch origin` → `git reset --hard origin/main`。
+- **顶栏「检查更新」在 ZIP 副本里提示 GitHub 404 / 401 / 403**：private 仓库的在线更新要 GitHub token —— `py deploy.py --token github_pat_xxx`（细粒度 token，只给这个仓库 Contents: Read-only），或把仓库改 public；也可以不联网，直接把新版 ZIP 拖到 `deploy.bat` 上更新（见「ZIP 下载的副本：一键部署 / 更新」）；
+- **提示「ZIP 版更新器 deploy.py 不可用」**：这是旧 ZIP（里面还没有 `deploy.py`）——让作者发一份带 `deploy.py` / `deploy.bat` 的新 ZIP，解压覆盖到旧目录（本地数据文件不在 ZIP 里，不会丢），之后就能用「检查更新」了；
+- **仍提示「该目录不是 git 仓库」**：说明还在跑旧版 `chart_app.py`（新版对 ZIP 副本会自动走 `deploy.py` 的 ZIP 更新，不会再报这个）。用新版 ZIP 覆盖一次即可。

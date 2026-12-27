@@ -87,15 +87,33 @@ def _git_run(args, timeout=30):
         return -1, "", str(e)
 
 
-def _update_check_worker():
-    """检查远端有没有新提交 → (state, msg)；state: available / none / error"""
+def _git_update_ready():
+    """这个目录能不能走 git 更新：有 .git 且 git 可用。"""
     if _find_git() is None:
-        return "error", "未找到 git：请安装 Git for Windows（cmd 里运行 winget install -e --id Git.Git），装完重启软件"
+        return False
     if not os.path.isdir(os.path.join(REPO_DIR, ".git")):
-        return "error", "该目录不是 git 仓库（可能是 ZIP 下载的）：请用 git clone 重新获取，见 README「快速开始」"
+        return False
     rc, out, err = _git_run(["rev-parse", "--is-inside-work-tree"])
-    if rc != 0 or out != "true":
-        return "error", "该目录不是 git 仓库（可能是 ZIP 下载的）：请用 git clone 重新获取，见 README「快速开始」"
+    return rc == 0 and out == "true"
+
+
+def _zip_update_check_worker():
+    """ZIP 下载的副本（没有 .git）：用独立更新器 deploy.py 检查 GitHub/ZIP 有没有新版。"""
+    try:
+        import deploy as _deployer
+    except Exception as e:
+        return "error", f"ZIP 版更新器 deploy.py 不可用：{e}"
+    try:
+        return _deployer.check_for_update(REPO_DIR)
+    except Exception as e:
+        return "error", f"检查更新失败：{e}"
+
+
+def _update_check_worker():
+    """检查远端有没有新提交/新版 → (state, msg)；state: available / none / error"""
+    if not _git_update_ready():
+        # 不是 git 仓库（ZIP 下载）或没装 git → 走 ZIP 更新器（不需要 git）
+        return _zip_update_check_worker()
     rc, out, err = _git_run(["fetch", "--quiet"], timeout=30)
     if rc != 0:
         return "error", err or "git fetch 失败（网络不通？）"
@@ -112,11 +130,17 @@ def _update_check_worker():
 
 
 def _update_pull_worker():
-    """拉取最新代码 → (state, msg)"""
-    rc, out, err = _git_run(["pull", "--ff-only"], timeout=60)
-    if rc == 0:
-        return "pulled", out or "已更新"
-    return "error", (err or out or "git pull 失败")[-300:]
+    """拉取最新代码 → (state, msg)。ZIP 副本（没有 .git）走 deploy.py 的 ZIP 更新。"""
+    if _git_update_ready():
+        rc, out, err = _git_run(["pull", "--ff-only"], timeout=60)
+        if rc == 0:
+            return "pulled", out or "已更新"
+        return "error", (err or out or "git pull 失败")[-300:]
+    try:
+        import deploy as _deployer
+        return _deployer.apply_update(REPO_DIR)
+    except Exception as e:
+        return "error", f"ZIP 更新失败：{e}"
 
 
 # ---------- 经济日历（数据由 MT5 的 CalendarExport.mq5 导出，时间为交易服务器时间） ----------
@@ -3508,7 +3532,8 @@ class MainWindow(QMainWindow):
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
         self.update_btn = QPushButton("检查更新")
-        self.update_btn.setToolTip("检查 GitHub 上有没有新版本；有更新时点击自动拉取")
+        self.update_btn.setToolTip("检查 GitHub 上有没有新版本；有更新时点击自动更新"
+                                   "（git clone 的走 git pull；ZIP 下载的走 deploy.py 的 ZIP 更新）")
         self.update_btn.clicked.connect(self._on_update_clicked)
         tb.addWidget(self.update_btn)
         self.connect_btn = QPushButton("连接")

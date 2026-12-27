@@ -39,7 +39,7 @@ def main():
         r = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=10)
         print("  [OK] git         ", (r.stdout or r.stderr).strip())
     except Exception:
-        print("  [缺] git          未安装（clone 代码 / 软件内『检查更新』需要 git）")
+        print("  [缺] git          未安装（git clone 要用；ZIP 下载的副本用 deploy.py 更新，不需要 git）")
 
     print("=" * 46)
     if ok:
