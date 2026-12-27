@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QListWidget, QPushButton, QMdiArea, QMdiSubWindow, QDockWidget, QToolBar,
     QSizePolicy, QMenu, QMenuBar, QTableWidget, QTableWidgetItem, QHeaderView,
     QDoubleSpinBox, QTabWidget, QSpinBox, QComboBox, QSlider, QStyleOptionSlider, QStyle, QCheckBox, QDateEdit,
-    QGraphicsRectItem, QGraphicsItem, QTabBar, QMessageBox,
+    QGraphicsRectItem, QGraphicsItem, QTabBar, QMessageBox, QColorDialog,
     QDialog, QFormLayout, QDialogButtonBox, QKeySequenceEdit, QFrame, QAbstractItemView,
 )
 import pyqtgraph as pg
@@ -534,14 +534,19 @@ class CornerHandle(QGraphicsRectItem):
 
 
 class DrawRect(QGraphicsRectItem):
-    """可选中（描边+四角手柄）、可调整、可删除/无限向右延伸的矩形。"""
+    """可选中（描边+四角手柄）、可调整、可删除/无限向右延伸、可换色的矩形。"""
 
-    def __init__(self, x, y, w, h, vb, infinite=False):
+    DEFAULT_COLOR = QColor(255, 235, 59, 40)   # 淡黄，透明度约 40
+
+    def __init__(self, x, y, w, h, vb, infinite=False, color=None):
         super().__init__(x, y, w, h)
         self.vb = vb
         self.infinite = infinite
+        self.color = QColor(color) if color is not None else QColor(self.DEFAULT_COLOR)
+        if not self.color.isValid():
+            self.color = QColor(self.DEFAULT_COLOR)
         self.setPen(pg.mkPen(None))                  # 默认不描边
-        self.setBrush(pg.mkBrush(255, 235, 59, 40))  # 淡黄，透明度约 40
+        self.setBrush(pg.mkBrush(self.color))
         self.setZValue(1.5)                           # 高于遮罩(1)、低于光标/水平线(2)，半透明不挡价格路径
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setAcceptHoverEvents(True)
@@ -604,11 +609,15 @@ class DrawRect(QGraphicsRectItem):
                 menu = QMenu()
                 act_del = menu.addAction("删除")
                 act_inf = menu.addAction("无限向右延伸")
+                menu.addSeparator()
+                act_col = menu.addAction("换色…")
                 chosen = menu.exec(ev.screenPos())
                 if chosen == act_del:
                     self._remove()
                 elif chosen == act_inf:
                     self._extend_infinite()
+                elif chosen == act_col:
+                    self._pick_color()
                 ev.accept()
             else:
                 # 未选中的矩形：不拦截右键，让图表右键（下单）生效
@@ -653,6 +662,31 @@ class DrawRect(QGraphicsRectItem):
             ev.accept()
         else:
             super().mouseDoubleClickEvent(ev)
+
+    def set_color(self, color, save=True):
+        """设置填充色（只改这一个矩形）；保留原来的透明度，只换色相。"""
+        c = QColor(color)
+        if not c.isValid():
+            return
+        if c.alpha() == 255 and self.color.alpha() < 255:
+            c.setAlpha(self.color.alpha())   # 选色对话框返回不透明色时，沿用原来的半透明
+        self.color = c
+        self.setBrush(pg.mkBrush(self.color))
+        if save:
+            self.vb._save_rects()
+
+    def _pick_color(self):
+        """右键 →「换色…」：只给当前选中的这个矩形换色。"""
+        parent = None
+        try:
+            sc = self.vb.scene()
+            if sc is not None and sc.views():
+                parent = sc.views()[0]
+        except Exception:
+            parent = None
+        c = QColorDialog.getColor(QColor(self.color), parent, "选择矩形颜色")
+        if c.isValid():
+            self.set_color(c)
 
     def _remove(self):
         for h in self._handles:
@@ -704,7 +738,7 @@ class DrawViewBox(pg.ViewBox):
                 try:
                     key = (round(float(r.get("x", 0)), 3), round(float(r.get("y", 0)), 3),
                            round(float(r.get("w", 0)), 1), round(float(r.get("h", 0)), 3),
-                           bool(r.get("infinite", False)))
+                           bool(r.get("infinite", False)), str(r.get("color", "")))
                 except Exception:
                     continue
                 if key in seen:
@@ -729,7 +763,8 @@ class DrawViewBox(pg.ViewBox):
         for r in self.rect_items:
             rect = r.rect()
             rects.append({"x": rect.left(), "y": rect.top(), "w": rect.width(),
-                          "h": rect.height(), "infinite": r.infinite})
+                          "h": rect.height(), "infinite": r.infinite,
+                          "color": r.color.name(QColor.NameFormat.HexArgb)})
         data[self.symbol] = rects
         try:
             with open(self.RECT_FILE, "w", encoding="utf-8") as f:
@@ -745,7 +780,8 @@ class DrawViewBox(pg.ViewBox):
                 h = d.get("h", 0)
                 if w <= 0 or h <= 0:
                     continue
-                r = DrawRect(d.get("x", 0), d.get("y", 0), w, h, self, infinite=d.get("infinite", False))
+                r = DrawRect(d.get("x", 0), d.get("y", 0), w, h, self, infinite=d.get("infinite", False),
+                             color=d.get("color"))
                 self.addItem(r, ignoreBounds=True)
                 self.rect_items.append(r)
             except Exception:
