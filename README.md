@@ -111,6 +111,7 @@ pip install -r requirements.txt
 ### 常见问题
 
 - **下单报 `CLIENT_DISABLES_AT`（10027）**：MT5 终端的「算法交易」开关没打开。请在终端顶部工具栏点「算法交易」按钮（打开后顶栏状态会正常显示 `连接 ✓`，否则显示 `⚠ 算法交易未开启`）。
+- **XAUUSD 红色虚线不显示**：① 先看「财经日历」dock 有没有事件（顶部提示「无数据 — 请在 MT5 里运行 CalendarExport 脚本」就是没导出）—— 要在 MT5 里运行过 `CalendarExport`（脚本用 `py deploy.py --mt5-calendar` 装）；② 把鼠标放在「启动财经日历」勾选框上看提示：会显示「已匹配 N 个…当前视野内 M 个」，M=0 说明当前缩放范围里本来没有适配事件（默认最近 1 小时一般没有，要缩到 CPI / 非农等当天）；③ 跑 `py check_env.py` 看「财经日历 / XAUUSD 红线自检」输出（文件路径、事件行数、适配时刻数）；④ 确认图表品种名就是 `XAUUSD`（带后缀的 XAUUSDm 之类不识别）；⑤ 尝试重新勾选一次「启动财经日历」或缩放一下视图。
 - **「检查更新」报网络错误 / 一直失败**：先确认能否打开 https://api.github.com（代理 / 防火墙）；也可以离线更新：把新版 ZIP 拖到 `deploy.bat` 上，或 `py deploy.py --zip 新版.zip`；
 - **提示「ZIP 版更新器 deploy.py 不可用」**：这是旧 ZIP（里面还没有 `deploy.py`）——让作者发一份带 `deploy.py` / `deploy.bat` 的新 ZIP，解压覆盖到旧目录（本地数据文件不在 ZIP 里，不会丢），之后就能用「检查更新」了；
 - **仍提示「该目录不是 git 仓库」**：说明还在跑旧版 `chart_app.py`（新版对 ZIP 副本会自动走 `deploy.py` 的 ZIP 更新，不会再报这个）。用新版 ZIP 覆盖一次即可。

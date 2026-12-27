@@ -2069,6 +2069,12 @@ class ChartWindow(QMdiSubWindow):
             if not evs:
                 self.cal_mark_item.clear()
                 self._clear_cal_labels()
+                try:
+                    self.cal_cb.setToolTip(
+                        "没有已适配的财经事件：请确认已在 MT5 里运行 CalendarExport 导出财经日历"
+                        "（财经日历 dock 里有没有事件？）")
+                except Exception:
+                    pass
                 return
             xs = self._ct(np.array([a for a, _ in evs], dtype=np.float64))
             self.cal_mark_item.set_data(xs)
@@ -2076,6 +2082,12 @@ class ChartWindow(QMdiSubWindow):
             x0, x1 = vb.viewRange()[0]
             i0 = int(np.searchsorted(xs, x0))
             i1 = int(np.searchsorted(xs, x1))
+            try:
+                self.cal_cb.setToolTip(
+                    f"已匹配 {len(evs)} 个 XAUUSD 关键消息时刻；当前视野内 {max(0, i1 - i0)} 个"
+                    "（只画视野内的；缩放到有事件的日期就能看到红色虚线）")
+            except Exception:
+                pass
             key = (i0, i1)
             if key != getattr(self, "_cal_label_key", None):
                 self._clear_cal_labels()
@@ -2904,6 +2916,12 @@ class ReplayChartWindow(QMdiSubWindow):
             if not evs:
                 self.cal_mark_item.clear()
                 self._clear_cal_labels()
+                try:
+                    self.cal_cb.setToolTip(
+                        "没有已适配的财经事件：请确认已在 MT5 里运行 CalendarExport 导出财经日历"
+                        "（财经日历 dock 里有没有事件？）")
+                except Exception:
+                    pass
                 return
             xs = np.array([a for a, _ in evs], dtype=np.float64)
             self.cal_mark_item.set_data(xs)
@@ -2911,6 +2929,12 @@ class ReplayChartWindow(QMdiSubWindow):
             x0, x1 = vb.viewRange()[0]
             i0 = int(np.searchsorted(xs, x0))
             i1 = int(np.searchsorted(xs, x1))
+            try:
+                self.cal_cb.setToolTip(
+                    f"已匹配 {len(evs)} 个关键消息时刻；当前视野内 {max(0, i1 - i0)} 个"
+                    "（只画视野内的；缩放到有事件的日期就能看到红色虚线）")
+            except Exception:
+                pass
             key = (i0, i1)
             if key != getattr(self, "_cal_label_key", None):
                 self._clear_cal_labels()
