@@ -3430,6 +3430,9 @@ class MainWindow(QMainWindow):
         self.status_timer.start(STATUS_MS)
         self._refresh_status()
         self._build_shortcuts()
+        self._free_geo = {}            # 最近一次自由窗口布局的各图几何
+        self._pending_chart_geo = {}   # 等 show 后再套用的自由窗口几何
+        self._pending_detached = {}    # 等 show 后再脱离成独立窗口的
         self.restore_layout()
         self._refresh_replay_symbols()
         self._apply_time_mode_ui()
@@ -3965,11 +3968,83 @@ class MainWindow(QMainWindow):
 
     def _on_tabbed_toggled(self, on):
         if on:
+            # 切到标签页前先记住当前自由布局（否则窗格铺满后几何就找不回来了）
+            try:
+                fg = self._capture_free_geo()
+                if fg:
+                    self._free_geo.update(fg)
+            except Exception:
+                pass
             self.mdi.setViewMode(QMdiArea.ViewMode.TabbedView)
             self._setup_tabbar_hooks()
         else:
             self.mdi.setViewMode(QMdiArea.ViewMode.SubWindowView)
-            self._arrange_subwindows()
+            restored = False
+            for s, c in list(self.charts.items()):
+                try:
+                    g = getattr(self, "_free_geo", {}).get(s)
+                    if g and c.mdiArea() is not None:
+                        c.setGeometry(int(g[0]), int(g[1]), int(g[2]), int(g[3]))
+                        restored = True
+                except Exception:
+                    pass
+            if not restored:
+                self._arrange_subwindows()
+
+    def _capture_free_geo(self):
+        """记下自由窗口模式下的各图几何（只在非标签页模式下有意义）。"""
+        fg = {}
+        for s, c in list(self.charts.items()):
+            try:
+                if c.mdiArea() is None:
+                    continue
+                g = c.normalGeometry() if c.isMaximized() else c.geometry()
+                if g.width() > 0 and g.height() > 0:
+                    fg[s] = [int(g.x()), int(g.y()), int(g.width()), int(g.height())]
+            except Exception:
+                pass
+        return fg
+
+    def _apply_pending_chart_layout(self):
+        """等主窗口 show / 停靠布局稳定之后，再套用自由窗口几何和「脱离标签页」状态。
+
+        不能在建窗口时就 setGeometry：那时主窗口还没布局完，MDI 区域尺寸不对，
+        ChartWindow.moveEvent 的 _clamp_to_mdi 会把位置夹回 (0,0)。
+        """
+        try:
+            for sym, g in list((getattr(self, "_pending_detached", None) or {}).items()):
+                cw = self.charts.get(sym)
+                if cw is None or len(g) != 4 or cw.mdiArea() is None:
+                    continue
+                try:
+                    self.mdi.removeSubWindow(cw)
+                    cw.showNormal()
+                    cw.setGeometry(int(g[0]), int(g[1]), int(g[2]), int(g[3]))
+                    cw.show()
+                    cw.raise_()
+                except Exception:
+                    pass
+            self._pending_detached = {}
+            if not self.act_tabbed.isChecked():
+                area = self.mdi
+                vw, vh = area.viewport().width(), area.viewport().height()
+                if vw > 50 and vh > 50:
+                    for sym, g in (getattr(self, "_pending_chart_geo", None) or {}).items():
+                        cw = self.charts.get(sym)
+                        if cw is None or cw.mdiArea() is None:
+                            continue
+                        try:
+                            x, y, w, h = [int(round(float(v))) for v in g]
+                            w = max(200, min(w, vw))
+                            h = max(120, min(h, vh))
+                            x = max(0, min(x, max(0, vw - w)))
+                            y = max(0, min(y, max(0, vh - h)))
+                            cw.setGeometry(x, y, w, h)
+                        except Exception:
+                            pass
+            self._pending_chart_geo = {}
+        except Exception:
+            pass
 
     def _arrange_subwindows(self):
         """自由窗口模式：窗口比 MDI 区域小一圈并错开，横竖都能拖得动。"""
@@ -4563,17 +4638,50 @@ class MainWindow(QMainWindow):
 
     # ---------- 布局缓存 ----------
     def save_layout(self):
-        charts_geo = {}
+        charts_geo = {}     # 自由窗口模式下的子窗口几何（相对 MDI 区域）
+        detached_geo = {}   # 「脱离标签页」的独立窗口几何（屏幕坐标）
+        try:
+            tabbed = bool(self.act_tabbed.isChecked())
+        except Exception:
+            tabbed = True
         for s, c in list(self.charts.items()):
             try:
-                charts_geo[s] = [c.x(), c.y(), c.width(), c.height()]
+                if c.mdiArea() is None:
+                    # 已脱离为独立顶层窗口
+                    detached_geo[s] = [c.x(), c.y(), c.width(), c.height()]
+                elif tabbed:
+                    # 标签页模式下子窗口都是铺满的，几何没意义 → 保留上次自由布局的几何
+                    g = getattr(self, "_free_geo", {}).get(s)
+                    if g:
+                        charts_geo[s] = list(g)
+                else:
+                    g = c.normalGeometry() if c.isMaximized() else c.geometry()
+                    charts_geo[s] = [g.x(), g.y(), g.width(), g.height()]
             except RuntimeError:
                 pass   # 已删除的窗口对象，跳过
+        if not tabbed:
+            try:
+                self._free_geo.update(charts_geo)   # 记住最近一次的自由布局
+            except Exception:
+                pass
+        active = None
+        try:
+            aw = self.mdi.activeSubWindow()
+            for s, c in self.charts.items():
+                if c is aw:
+                    active = s
+                    break
+        except Exception:
+            pass
         state = {
             "geometry": [self.x(), self.y(), self.width(), self.height()],
             "maximized": self.isMaximized(),
-            "symbols": [s for s in self.charts.keys() if s in charts_geo],
+            "symbols": list(self.charts.keys()),
             "charts": charts_geo,
+            "detached": detached_geo,
+            "tabbed": tabbed,
+            "active": active,
+            "layout_version": 2,
             "favorites": self.favorites,
             "sltp_defaults": self.sltp_defaults,
             "sltp_global": self.sltp_global,
@@ -4627,30 +4735,61 @@ class MainWindow(QMainWindow):
             if tm in ("server", "local"):
                 self.time_mode = tm
                 self._apply_time_mode_ui()
+            # 标签页 / 自由窗口模式 + 自由窗口几何 + 脱离标签页的窗口
+            tabbed = state.get("tabbed", True)
+            self._free_geo = {}
+            for sym, cg in (state.get("charts") or {}).items():
+                if isinstance(cg, (list, tuple)) and len(cg) == 4:
+                    try:
+                        self._free_geo[sym] = [float(v) for v in cg]
+                    except Exception:
+                        pass
+            self._pending_chart_geo = dict(self._free_geo)
+            self._pending_detached = {}
+            for sym, cg in (state.get("detached") or {}).items():
+                if isinstance(cg, (list, tuple)) and len(cg) == 4:
+                    try:
+                        self._pending_detached[sym] = [float(v) for v in cg]
+                    except Exception:
+                        pass
+            try:
+                self.act_tabbed.blockSignals(True)
+                self.act_tabbed.setChecked(bool(tabbed))
+                self.act_tabbed.blockSignals(False)
+                self.mdi.setViewMode(QMdiArea.ViewMode.TabbedView if tabbed
+                                     else QMdiArea.ViewMode.SubWindowView)
+            except Exception:
+                pass
             for sym in state.get("symbols", []):
                 self._open_symbol(sym)
-            for sym, g in state.get("charts", {}).items():
-                if sym in self.charts and len(g) == 4:
-                    self.charts[sym].setGeometry(g[0], g[1], g[2], g[3])
+            av = state.get("active")
+            if av and av in self.charts:
+                try:
+                    self.mdi.setActiveSubWindow(self.charts[av])
+                except Exception:
+                    pass
             dock_hex = state.get("dock_state")
             if dock_hex:
                 self.restoreState(QByteArray(bytes.fromhex(dock_hex)))
-                # 旧版存档里没有独立的「回放」dock：保证它和「订单」同组（底部标签可切）
-                try:
-                    if self.replay_dock not in self.tabifiedDockWidgets(self.orders_dock):
-                        self.tabifyDockWidget(self.orders_dock, self.replay_dock)
-                        self.orders_dock.raise_()
-                    # 旧布局里财经日历是和订单 tab 在一起的：现在要求独立 dock（不 tab 化，可拖动）
-                    if (self.calendar_dock in self.tabifiedDockWidgets(self.orders_dock)
-                            or self.calendar_dock in self.tabifiedDockWidgets(self.replay_dock)):
-                        self.addDockWidget(Qt.BottomDockWidgetArea, self.calendar_dock)
-                        self.splitDockWidget(self.orders_dock, self.calendar_dock, Qt.Horizontal)
-                except Exception:
-                    pass
+                if "layout_version" not in state:
+                    # 仅旧版存档才做迁移（新版存档以用户拖出来的布局为准，不再强行改写）
+                    try:
+                        if self.replay_dock not in self.tabifiedDockWidgets(self.orders_dock):
+                            self.tabifyDockWidget(self.orders_dock, self.replay_dock)
+                            self.orders_dock.raise_()
+                        # 旧布局里财经日历是和订单 tab 在一起的：现在要求独立 dock（不 tab 化，可拖动）
+                        if (self.calendar_dock in self.tabifiedDockWidgets(self.orders_dock)
+                                or self.calendar_dock in self.tabifiedDockWidgets(self.replay_dock)):
+                            self.addDockWidget(Qt.BottomDockWidgetArea, self.calendar_dock)
+                            self.splitDockWidget(self.orders_dock, self.calendar_dock, Qt.Horizontal)
+                    except Exception:
+                        pass
         except Exception:
             pass
         self._refresh_fav_list()
         self._refresh_shortcut_hints()
+        if self._pending_chart_geo or self._pending_detached:
+            QTimer.singleShot(0, self._apply_pending_chart_layout)
 
     def closeEvent(self, event):
         self.save_layout()
