@@ -518,7 +518,8 @@ class DragZoomPriceAxis(pg.AxisItem):
 
 
 class CornerHandle(QGraphicsRectItem):
-    """矩形角点手柄：拖动调整尺寸。"""
+    """矩形手柄：四角（调两个方向）+ 四边中点（只调那一条边）。"""
+
     SIZE = 8
 
     def __init__(self, rect, corner):
@@ -530,6 +531,14 @@ class CornerHandle(QGraphicsRectItem):
         self.setZValue(2)
         self.setAcceptHoverEvents(True)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)  # 固定像素大小，正方形
+        if corner in ("t", "b"):
+            self.setCursor(Qt.SizeVerCursor)
+        elif corner in ("l", "r"):
+            self.setCursor(Qt.SizeHorCursor)
+        elif corner in ("tl", "br"):
+            self.setCursor(Qt.SizeFDiagCursor)
+        else:
+            self.setCursor(Qt.SizeBDiagCursor)
         self._dragging = False
 
     def mousePressEvent(self, ev):
@@ -543,7 +552,10 @@ class CornerHandle(QGraphicsRectItem):
         if self._dragging:
             vb = self.rect.vb
             view = vb.mapSceneToView(ev.scenePos())
-            self.rect.resize_corner_to(self.corner, view.x(), view.y())
+            if self.corner in ("t", "b", "l", "r"):
+                self.rect.resize_edge_to(self.corner, view.x(), view.y())
+            else:
+                self.rect.resize_corner_to(self.corner, view.x(), view.y())
             ev.accept()
         else:
             super().mouseMoveEvent(ev)
@@ -580,7 +592,8 @@ class DrawRect(QGraphicsRectItem):
         self._create_handles()
 
     def _create_handles(self):
-        for corner in ("tl", "tr", "bl", "br"):
+        # 四角 + 四边中点（上/下/左/右）
+        for corner in ("tl", "tr", "bl", "br", "t", "b", "l", "r"):
             h = CornerHandle(self, corner)
             h.setVisible(False)
             self.vb.addItem(h, ignoreBounds=True)
@@ -588,28 +601,65 @@ class DrawRect(QGraphicsRectItem):
         self._update_handles()
 
     def _update_handles(self):
+        """定位手柄：四角用真实角点；四边中点用「可见部分的中点」。
+
+        跨天/超大矩形的边中点可能超出屏幕 → 取这条边与当前视野交集的中点
+        （视野横跨整条边时 = 屏幕中间），这样总拖得到；整条边都不在视野里就藏掉该手柄。
+        """
         r = self.rect()
-        pts = {"tl": (r.left(), r.top()), "tr": (r.right(), r.top()),
-               "bl": (r.left(), r.bottom()), "br": (r.right(), r.bottom())}
+        try:
+            (vx0, vx1), (vy0, vy1) = self.vb.viewRange()
+        except Exception:
+            vx0 = vx1 = vy0 = vy1 = None
+        selected = self.isSelected()
         for h in self._handles:
-            if self.infinite and h.corner in ("tr", "br"):
-                continue   # 无限矩形右侧手柄不显示
-            x, y = pts[h.corner]
-            h.setPos(x, y)
+            c = h.corner
+            if c in ("tl", "tr", "bl", "br"):
+                if self.infinite and c in ("tr", "br"):
+                    h.setVisible(False)   # 无限矩形右侧手柄不显示
+                    continue
+                if c == "tl":
+                    x, y = r.left(), r.top()
+                elif c == "tr":
+                    x, y = r.right(), r.top()
+                elif c == "bl":
+                    x, y = r.left(), r.bottom()
+                else:
+                    x, y = r.right(), r.bottom()
+                h.setPos(x, y)
+                h.setVisible(bool(selected))
+                continue
+            # ---- 四边中点手柄：只放在可见的那段边的中点 ----
+            pos = None
+            try:
+                if vx0 is not None:
+                    if c in ("t", "b"):
+                        xa = max(r.left(), vx0)
+                        xb = min(r.right(), vx1)
+                        y = r.top() if c == "t" else r.bottom()
+                        if xb > xa and vy0 <= y <= vy1:
+                            pos = ((xa + xb) / 2.0, y)
+                    else:
+                        ya = max(r.top(), vy0)
+                        yb = min(r.bottom(), vy1)
+                        x = r.left() if c == "l" else r.right()
+                        if yb > ya and vx0 <= x <= vx1:
+                            pos = (x, (ya + yb) / 2.0)
+            except Exception:
+                pos = None
+            if pos is None:
+                h.setVisible(False)
+            else:
+                h.setPos(float(pos[0]), float(pos[1]))
+                h.setVisible(bool(selected))
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemSelectedHasChanged:
             if value:
                 self.setPen(pg.mkPen("#ffeb3b", width=1))   # 选中显示描边
-                for h in self._handles:
-                    if self.infinite and h.corner in ("tr", "br"):
-                        h.setVisible(False)
-                    else:
-                        h.setVisible(True)
             else:
                 self.setPen(pg.mkPen(None))                  # 取消选中隐藏描边
-                for h in self._handles:
-                    h.setVisible(False)
+            self._update_handles()
         return super().itemChange(change, value)
 
     def resize_corner_to(self, corner, x, y):
@@ -622,6 +672,20 @@ class DrawRect(QGraphicsRectItem):
             r.setTop(min(y, r.bottom() - 0.0001))
         if "b" in corner:
             r.setBottom(max(y, r.top() + 0.0001))
+        self.setRect(r)
+        self._update_handles()
+
+    def resize_edge_to(self, edge, x, y):
+        """拖边中点手柄：只动那一条边（上/下/左/右），另一个方向不变。"""
+        r = self.rect()
+        if edge == "t":
+            r.setTop(min(y, r.bottom() - 0.0001))
+        elif edge == "b":
+            r.setBottom(max(y, r.top() + 0.0001))
+        elif edge == "l":
+            r.setLeft(min(x, r.right() - 0.0001))
+        elif edge == "r":
+            r.setRight(max(x, r.left() + 0.0001))
         self.setRect(r)
         self._update_handles()
 
@@ -741,6 +805,8 @@ class DrawViewBox(pg.ViewBox):
         self._rect_temp = None
         self.rect_items = []
         self.load_rects()
+        # 视野缩放/平移后，选中矩形的边中点手柄要跟着重新放到「可见部分的中点」
+        self.sigRangeChanged.connect(self._on_view_range_changed_handles)
 
     @staticmethod
     def _merge_rects(data):
@@ -839,6 +905,15 @@ class DrawViewBox(pg.ViewBox):
     def deselect_all(self):
         for r in self.rect_items:
             r.setSelected(False)
+
+    def _on_view_range_changed_handles(self, *args):
+        """视野变了：重新算选中矩形的边中点手柄位置（跨天矩形的手柄保持在可见边的中间）。"""
+        for r in list(getattr(self, "rect_items", [])):
+            try:
+                if r.isSelected():
+                    r._update_handles()
+            except Exception:
+                pass
 
     def mousePressEvent(self, ev):
         if self.draw_mode and ev.button() == Qt.LeftButton:
