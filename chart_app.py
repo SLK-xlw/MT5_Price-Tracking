@@ -3508,6 +3508,12 @@ class MainWindow(QMainWindow):
         self._build_positions_panel()
         self._build_calendar_dock()
         self._add_dock_menu_actions()
+        # 左下角归「左侧 dock 区」：左侧一列（交易品种/盈亏图表/财经日历…）可以一直通到窗口底部，
+        # 底部 dock（订单/回放）只占图表下方、不再横跨左列下面 → 才有「左列通高 + 右下」这种布局。
+        try:
+            self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.LeftDockWidgetArea)
+        except Exception:
+            pass
 
         self.status_timer = QTimer(self)
         self.status_timer.timeout.connect(self._refresh_status)
@@ -4869,6 +4875,12 @@ class MainWindow(QMainWindow):
                             self.splitDockWidget(self.orders_dock, self.calendar_dock, Qt.Horizontal)
                     except Exception:
                         pass
+        except Exception:
+            pass
+        # restoreState 会把 corner 归属一起还原（之前存的 state 里左下角归底部区）→ 这里再设一次，
+        # 保证「左列通高 + 底部 dock 只在图表下方」的布局生效（并随下次 saveState 存下去）。
+        try:
+            self.setCorner(Qt.Corner.BottomLeftCorner, Qt.DockWidgetArea.LeftDockWidgetArea)
         except Exception:
             pass
         self._refresh_fav_list()
