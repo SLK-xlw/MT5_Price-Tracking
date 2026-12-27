@@ -8,22 +8,23 @@
 
 用法（在本目录打开 cmd，或双击 deploy.bat）：
     py deploy.py                  检查 + 在线更新（GitHub 最新 main，会先问）
-    py deploy.py --zip 文件.zip    用本地 ZIP 包更新（朋友把新 ZIP 发过来时用）
+    py deploy.py --zip 文件.zip    用本地 ZIP 包更新（离线可用）
     py deploy.py --check          只检查有没有更新
     py deploy.py --deps           更新后顺便 pip install -r requirements.txt
     py deploy.py --run            更新后启动 chart_app.py
+    py deploy.py --mt5-calendar   把 mql5/CalendarExport.mq5(+.ex5) 装进本机 MT5 的 MQL5\\Scripts
+    py deploy.py --yes            不询问，直接更新
     py deploy.py --dir D:\\xxx     指定要更新的目录（默认：本文件所在目录）
-    py deploy.py --token ghp_xxx  保存 GitHub token 到 chart_update.json
 
-private 仓库的在线更新：需要 GitHub token（只读 Contents 权限即可），
-写进本目录的 chart_update.json：
-    {"github_token": "github_pat_xxxxxxxx"}
-（GitHub → Settings → Developer settings → Personal access tokens → Fine-grained
- tokens → 选这个仓库 → Repository permissions → Contents: Read-only）
-把仓库设为 public 就免 token 了。
+仓库现在是 public：在线检查 / 下载 GitHub 最新版**不需要账号或 token**。
+- 全新安装：空文件夹里放个 deploy.py → py deploy.py --deps --run
+  （或直接下载 GitHub ZIP 解压，双击 deploy.bat）
+- 之后更新：软件内「检查更新」/ py deploy.py / 双击 deploy.bat
+- 离线也行：有新 ZIP 就 py deploy.py --zip 新版.zip（或拖到 deploy.bat 上）
+- 旧 chart_update.json 里的 github_token / zip_path 仍兼容，但公开仓库不需要 token 了。
 
-也可以完全不联网更新：让有新版 ZIP 的人（或自己）下载新版 ZIP 发过来，
-然后  py deploy.py --zip 新版.zip  （或者双击 deploy.bat 按提示操作）。
+MT5 日历脚本：py deploy.py --mt5-calendar → 自动复制到本机 MT5 的 MQL5\\Scripts，
+然后到 MT5「导航器 → 脚本」里运行 CalendarExport。
 """
 from __future__ import annotations
 
@@ -122,10 +123,10 @@ def _http_get(url, token=None, timeout=60, as_json=False):
 def _explain_http(e):
     code = getattr(e, "code", None)
     if code == 404:
-        return ("GitHub 返回 404：仓库不存在 / 是 private 仓库但没配置有权限的 token"
-                "（在 chart_update.json 写 github_token，见 README「ZIP 部署 / 更新」）")
+        return "GitHub 返回 404：仓库 / 分支地址不对（deploy.py 的 DEFAULT_REPO / branch），或仓库暂时不可见"
     if code in (401, 403):
-        return ("GitHub 拒绝访问（401/403）：github_token 无效、过期，或没有 Contents 读取权限")
+        return ("GitHub 拒绝访问（401/403）：可能是匿名 API 频率限制（60 次/小时）用完了，稍后重试；"
+                "旧 token 若失效也会这样")
     return f"GitHub 请求失败：HTTP {code} {getattr(e, 'reason', '')}"
 
 
@@ -271,6 +272,68 @@ def install_zip_bytes(data, base):
 
 
 # --------------------------------------------------------------------------- #
+# MT5 日历脚本部署（CalendarExport.mq5 → MQL5\Scripts）
+# --------------------------------------------------------------------------- #
+def _mt5_terminal_dirs():
+    """本机 MT5 终端数据目录（含 MQL5 子目录）：先用 MetaTrader5 拿当前终端，再扫 %APPDATA%。"""
+    found = []
+    try:
+        import MetaTrader5 as mt5
+        if mt5.initialize():
+            try:
+                ti = mt5.terminal_info()
+                dp = getattr(ti, "data_path", "") if ti else ""
+                if dp and os.path.isdir(dp):
+                    found.append(dp)
+            finally:
+                mt5.shutdown()
+    except Exception:
+        pass
+    base = os.path.join(os.environ.get("APPDATA") or "", "MetaQuotes", "Terminal")
+    try:
+        for nm in os.listdir(base):
+            p = os.path.join(base, nm)
+            if os.path.isdir(os.path.join(p, "MQL5")) and p not in found:
+                found.append(p)
+    except Exception:
+        pass
+    return [p for p in found if os.path.isdir(os.path.join(p, "MQL5"))]
+
+
+def install_mt5_calendar(base=None):
+    """把 mql5/CalendarExport.mq5 + .ex5 复制到本机 MT5 的 MQL5\\Scripts。返回是否成功。"""
+    base = _base_dir(base)
+    src_dir = os.path.join(base, "mql5")
+    names = [n for n in ("CalendarExport.mq5", "CalendarExport.ex5")
+             if os.path.isfile(os.path.join(src_dir, n))]
+    if not names:
+        print("没找到 mql5/CalendarExport.mq5（要先有程序目录 / 或先更新到新版）")
+        return False
+    dirs = _mt5_terminal_dirs()
+    if not dirs:
+        print("没找到 MT5 终端数据目录（%APPDATA%\\MetaQuotes\\Terminal\\*\\MQL5）"
+              "——请确认已安装并启动过一次 MT5")
+        return False
+    ok = 0
+    for dp in dirs:
+        scripts = os.path.join(dp, "MQL5", "Scripts")
+        try:
+            os.makedirs(scripts, exist_ok=True)
+            for n in names:
+                shutil.copy2(os.path.join(src_dir, n), os.path.join(scripts, n))
+            print("已部署 CalendarExport →", scripts)
+            ok += 1
+        except Exception as e:
+            print("复制失败:", scripts, e)
+    if ok:
+        print("下一步：打开 MT5 → 导航器 → 右键「脚本」→ 刷新 → 双击 CalendarExport 运行")
+        print("       （默认导出前 365 天 / 后 14 天；可改输入参数）")
+        print("       导出文件：%APPDATA%\\MetaQuotes\\Terminal\\Common\\Files\\economic_calendar.tsv")
+        print("       软件的「财经日历」dock 3 秒内自动读取新文件。")
+    return ok > 0
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 def _ask(prompt, default=True):
@@ -316,6 +379,9 @@ def main(argv=None):
     ap.add_argument("--token", default=None, help="保存 GitHub token 到 chart_update.json")
     ap.add_argument("--deps", action="store_true", help="更新后 pip install -r requirements.txt")
     ap.add_argument("--run", action="store_true", help="更新后启动 chart_app.py")
+    ap.add_argument("--mt5-calendar", dest="mt5_calendar", action="store_true",
+                    help="把 mql5/CalendarExport.mq5+.ex5 部署到本机 MT5 的 MQL5\\Scripts")
+    ap.add_argument("--yes", "-y", action="store_true", help="不询问，直接更新")
     ap.add_argument("zip_pos", nargs="?", default=None,
                     help="直接给一个 ZIP 文件路径（等同于 --zip；把 ZIP 拖到 deploy.bat 上就是这种）")
     args = ap.parse_args(argv)
@@ -330,6 +396,11 @@ def main(argv=None):
         print(f"已把 GitHub token 保存到 {os.path.join(base, CONFIG_FILE)}")
         if not (args.check or args.zip_file):
             return 0
+
+    if args.mt5_calendar:
+        ok_cal = install_mt5_calendar(base)
+        if not (args.zip_file or args.check):
+            return 0 if ok_cal else 1
 
     print("目录：", base)
     if not os.path.isfile(os.path.join(base, "chart_app.py")):
@@ -360,16 +431,17 @@ def main(argv=None):
             return 0 if state != "error" else 1
         if state == "error":
             print()
-            print("可以把 args.zip_file（新版 ZIP）拿来用：")
+            print("请检查网络后重试；也可以离线用新版 ZIP：")
             print("    py deploy.py --zip 新版.zip")
-            print("也可以配置 GitHub token（private 仓库在线更新需要）：")
-            print("    py deploy.py --token github_pat_xxx")
-            print("详见 README「ZIP 部署 / 更新」。")
+            print("（公开仓库在线更新不需要 token；仍报错请看 README「ZIP 下载的副本」）")
             return 1
         if state == "none":
             print("已是最新，无需更新。想强制重装可用： py deploy.py --zip 新版.zip")
         else:
-            if not _ask("现在更新吗？", True):
+            fresh = not os.path.isfile(os.path.join(base, "chart_app.py"))
+            if fresh:
+                print("全新安装：正在下载并安装最新版 ...")
+            elif (not args.yes) and (not _ask("现在更新吗？", True)):
                 return 0
             state, msg = apply_update(base)
             print(msg)
@@ -386,6 +458,8 @@ def main(argv=None):
             print("更新完成，重启 chart_app.py 生效。")
             if not args.deps:
                 print("如果依赖有变化：py deploy.py --deps   （或 py -m pip install -r requirements.txt）")
+            if not args.mt5_calendar:
+                print("把 MT5 日历脚本也装到终端里：py deploy.py --mt5-calendar")
     return 0
 
 

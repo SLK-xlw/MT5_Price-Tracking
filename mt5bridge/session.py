@@ -1,4 +1,4 @@
-"""共享会话：MT5 连接与通用查询（连接是进程级全局的，collector 与 trader 共用）"""
+"""共享会话：MT5 连接与通用查询（连接是进程级全局的，manager 与 trader 共用）"""
 from datetime import datetime, timezone
 
 import MetaTrader5 as mt5
