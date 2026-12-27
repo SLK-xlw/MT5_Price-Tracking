@@ -3841,7 +3841,8 @@ class MainWindow(QMainWindow):
         self.calendar_date.dateChanged.connect(self._on_calendar_date_changed)
         top.addWidget(self.calendar_date)
         btn_today = QPushButton("今天")
-        btn_today.clicked.connect(lambda: self.calendar_date.setDate(QDate.currentDate()))
+        btn_today.setToolTip("跳回今天（按当前「时间显示」模式的日期）")
+        btn_today.clicked.connect(lambda: self._goto_calendar_today())
         top.addWidget(btn_today)
         self.calendar_high_cb = QCheckBox("只看中/高")
         self.calendar_high_cb.toggled.connect(self._refresh_calendar)
@@ -3927,15 +3928,17 @@ class MainWindow(QMainWindow):
         if m != getattr(self, "_cal_file_mtime", None):
             self._reload_calendar()
 
+    def _cal_local_datetime(self, epoch_ms):
+        """事件 epoch_ms（服务器墙钟的 epoch）→ 按当前「时间显示」模式的 datetime。"""
+        if getattr(self, "time_mode", "server") == "local":
+            return datetime.fromtimestamp((int(epoch_ms) - SERVER_OFFSET_MS) / 1000.0,
+                                          tz=timezone.utc).astimezone(timezone(timedelta(hours=8)))
+        return datetime.fromtimestamp(int(epoch_ms) / 1000.0, tz=timezone.utc)
+
     def _fmt_cal_time(self, epoch_ms):
         """服务器时间(当 UTC 读的 epoch) → 按当前时间模式显示 HH:MM。"""
         try:
-            if getattr(self, "time_mode", "server") == "local":
-                dt = datetime.fromtimestamp((int(epoch_ms) - SERVER_OFFSET_MS) / 1000.0,
-                                            tz=timezone.utc).astimezone(timezone(timedelta(hours=8)))
-            else:
-                dt = datetime.fromtimestamp(int(epoch_ms) / 1000.0, tz=timezone.utc)
-            return dt.strftime("%H:%M")
+            return self._cal_local_datetime(epoch_ms).strftime("%H:%M")
         except Exception:
             return ""
 
@@ -3960,7 +3963,8 @@ class MainWindow(QMainWindow):
                 if not now_placed and e["epoch_ms"] > now_ms:
                     rows.append(("now", None))     # 「现在」分隔行插在最后一个已过事件之后
                     now_placed = True
-                day = datetime.fromtimestamp(int(e["epoch_ms"]) / 1000.0, tz=timezone.utc).date()
+                # 日期分组也要跟「时间显示」模式一致（GMT+8 模式下日期可能和服务器日期差一天）
+                day = self._cal_local_datetime(e["epoch_ms"]).date()
                 if day != prev:
                     rows.append(("day", day))
                     day_rows.setdefault(day.isoformat(), len(rows) - 1)
@@ -4072,11 +4076,26 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _cal_today_date(self):
+        """当前显示模式下的「今天」（server=服务器日期，local=GMT+8 日期）。"""
+        try:
+            now_ms = int(time.time() * 1000) + SERVER_OFFSET_MS
+            return self._cal_local_datetime(now_ms).date()
+        except Exception:
+            return QDate.currentDate().toPython()
+
+    def _goto_calendar_today(self):
+        try:
+            d = self._cal_today_date()
+            self.calendar_date.setDate(QDate(d.year, d.month, d.day))
+        except Exception:
+            pass
+
     def _scroll_to_calendar_date(self):
         try:
             d = self.calendar_date.date().toPython().isoformat()
             r = getattr(self, "_cal_day_rows", {}).get(d)
-            if self.calendar_date.date() == QDate.currentDate():
+            if self.calendar_date.date().toPython() == self._cal_today_date():
                 rnow = getattr(self, "_cal_now_row", None)
                 if rnow is not None:
                     r = max(0, rnow - 2)   # 今天：滚到「现在」附近（上面留两行已过的做参照）
