@@ -484,6 +484,9 @@ class DragZoomDateAxis(pg.DateAxisItem):
             return super().tickStrings(values, scale, spacing)
         try:
             rv = np.asarray(self._ut_fn(np.asarray(values, dtype=np.float64)), dtype=np.float64)
+            # 压缩坐标反算回真实时间会带 <1 秒的浮点误差（22:00 → 21:59:59.999），
+            # 直接格式化会把日期显示成前一天。刻度本来就是整秒，四舍五入回去。
+            rv = np.rint(rv)
             return super().tickStrings(rv, scale, spacing)
         except Exception:
             return super().tickStrings(values, scale, spacing)
