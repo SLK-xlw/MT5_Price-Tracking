@@ -3,14 +3,32 @@ from datetime import datetime, timezone
 
 import MetaTrader5 as mt5
 
+_connected = False
+
 
 def connect():
-    """建立到 MT5 终端的连接（幂等，重复调用安全）。返回是否成功。"""
-    return bool(mt5.initialize())
+    """建立到 MT5 终端的连接（幂等，重复调用安全）。返回是否成功。
+
+    已连上时不再重复调 mt5.initialize()——它每次要 ~20ms，会让下单后刷新/每秒的
+    持仓查询白等；用 terminal_info() 快速探一下终端还在不在就行。
+    """
+    global _connected
+    if _connected:
+        try:
+            if mt5.terminal_info() is not None:
+                return True
+        except Exception:
+            pass
+        _connected = False
+    ok = bool(mt5.initialize())
+    _connected = ok
+    return ok
 
 
 def disconnect():
     """断开连接。"""
+    global _connected
+    _connected = False
     mt5.shutdown()
 
 

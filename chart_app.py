@@ -13,13 +13,14 @@ import json
 import csv
 import re
 import time
+import queue
 import subprocess
 import threading
 from datetime import datetime, timezone, timedelta
 
 import numpy as np
 
-from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate, QPointF, QEvent, QPoint, QUrl
+from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate, QPointF, QEvent, QPoint, QUrl, QObject
 from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen, QPolygonF, QCursor, QDesktopServices, QBrush
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
@@ -141,6 +142,55 @@ def _update_pull_worker():
         return _deployer.apply_update(REPO_DIR)
     except Exception as e:
         return "error", f"ZIP 更新失败：{e}"
+
+
+# ---------- 后台 MT5 操作队列：下单/撤单/改单等阻塞调用不卡界面 ----------
+class _Mt5Bg(QObject):
+    """串行后台线程跑 MT5 的阻塞调用；结果回主线程调用回调 cb(result, error)。"""
+    _done = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self._q = queue.Queue()
+        self._done.connect(self._handle)
+        threading.Thread(target=self._loop, daemon=True, name="mt5-bg").start()
+
+    def submit(self, fn, cb=None):
+        self._q.put((fn, cb))
+
+    def _loop(self):
+        while True:
+            fn, cb = self._q.get()
+            try:
+                res = fn()
+                err = None
+            except Exception as e:
+                res = None
+                err = e
+            try:
+                self._done.emit((cb, res, err))
+            except Exception:
+                pass
+
+    def _handle(self, payload):
+        cb, res, err = payload
+        if cb is None:
+            return
+        try:
+            cb(res, err)
+        except Exception:
+            pass
+
+
+_mt5_bg = None
+
+
+def mt5_background():
+    """全局唯一的 MT5 后台线程队列（在 GUI 线程里首次创建）。"""
+    global _mt5_bg
+    if _mt5_bg is None:
+        _mt5_bg = _Mt5Bg()
+    return _mt5_bg
 
 
 # ---------- 经济日历（数据由 MT5 的 CalendarExport.mq5 导出，时间为交易服务器时间） ----------
@@ -2406,26 +2456,76 @@ class ChartWindow(QMdiSubWindow):
             tp = ref_price + tpp * point if is_long else ref_price - tpp * point
         return float(sl), float(tp)
 
+    def _run_trade_async(self, fn, done=None):
+        """MT5 下单/撤单/改单这类阻塞调用 → 后台线程串行执行（界面继续画 tick），
+        完成后回主线程调用 done(result, error)。"""
+        try:
+            mt5_background().submit(fn, done)
+        except Exception as e:
+            if done is not None:
+                try:
+                    done(None, e)
+                except Exception:
+                    pass
+
     def execute_long(self):
+        if getattr(self, "_order_busy", False):
+            self._msg(f"{self.symbol} 下单中…（上一次还没返回）")
+            return
         sl, tp = self._default_sltp_prices(True)
-        r = self.trader.buy(self._volume(), sl=sl, tp=tp, comment="w_long")
-        self.refresh_positions()
-        self._msg(f"{self.symbol} 做多 {'✓' if r.ok else '✗'} {r.retcode_text}" + (f" @ {r.price:.2f}" if r.ok else ""))
+        vol = self._volume()
+
+        def work():
+            return self.trader.buy(vol, sl=sl, tp=tp, comment="w_long")
+
+        def done(r, err):
+            self._order_busy = False
+            if err is not None:
+                self._msg(f"{self.symbol} 做多 ✗ {err}")
+                return
+            self._msg(f"{self.symbol} 做多 {'✓' if r.ok else '✗'} {r.retcode_text}" + (f" @ {r.price:.2f}" if r.ok else ""))
+            self.refresh_positions()
+
+        self._order_busy = True
+        self._run_trade_async(work, done)
 
     def execute_short(self):
+        if getattr(self, "_order_busy", False):
+            self._msg(f"{self.symbol} 下单中…（上一次还没返回）")
+            return
         sl, tp = self._default_sltp_prices(False)
-        r = self.trader.sell(self._volume(), sl=sl, tp=tp, comment="s_short")
-        self.refresh_positions()
-        self._msg(f"{self.symbol} 做空 {'✓' if r.ok else '✗'} {r.retcode_text}" + (f" @ {r.price:.2f}" if r.ok else ""))
+        vol = self._volume()
+
+        def work():
+            return self.trader.sell(vol, sl=sl, tp=tp, comment="s_short")
+
+        def done(r, err):
+            self._order_busy = False
+            if err is not None:
+                self._msg(f"{self.symbol} 做空 ✗ {err}")
+                return
+            self._msg(f"{self.symbol} 做空 {'✓' if r.ok else '✗'} {r.retcode_text}" + (f" @ {r.price:.2f}" if r.ok else ""))
+            self.refresh_positions()
+
+        self._order_busy = True
+        self._run_trade_async(work, done)
 
     def close_position(self):
-        results = self.trader.close_all()
-        self.refresh_positions()
-        if not results:
-            self._msg(f"{self.symbol} 无持仓")
-        else:
-            ok = all(x.ok for x in results)
-            self._msg(f"{self.symbol} 平仓 {'✓' if ok else '✗'}")
+        def work():
+            return self.trader.close_all()
+
+        def done(results, err):
+            if err is not None:
+                self._msg(f"{self.symbol} 平仓 ✗ {err}")
+                return
+            self.refresh_positions()
+            if not results:
+                self._msg(f"{self.symbol} 无持仓")
+            else:
+                ok = all(x.ok for x in results)
+                self._msg(f"{self.symbol} 平仓 {'✓' if ok else '✗'}")
+
+        self._run_trade_async(work, done)
 
     def refresh_positions(self):
         """以 MT5 实际持仓/挂单为准重绘（SL/TP 通过拖动线上标签设置）。"""
@@ -2561,49 +2661,93 @@ class ChartWindow(QMdiSubWindow):
         return (p.price_open - price) * p.volume * self.contract_size
 
     def _close_position_by_ticket(self, ticket):
-        r = self.trader.close(ticket)
-        self._msg(f"平仓 {'✓' if r.ok else '✗'} {r.retcode_text}")
-        self.refresh_positions()
+        def work():
+            return self.trader.close(ticket)
+
+        def done(r, err):
+            if err is not None:
+                self._msg(f"平仓 ✗ {err}")
+                return
+            self._msg(f"平仓 {'✓' if r.ok else '✗'} {r.retcode_text}")
+            self.refresh_positions()
+
+        self._run_trade_async(work, done)
 
     def _set_sltp(self, ticket, role, price):
-        positions = {p.ticket: p for p in self.trader.positions()}
-        p = positions.get(ticket)
-        if p is None:
-            return
-        sl, tp = p.sl, p.tp
-        if role == "sl":
-            sl = price
-        else:
-            tp = price
-        r = self.trader.set_sl_tp(ticket, sl, tp)
-        self._msg(f"设{'止损' if role == 'sl' else '止盈'} {'✓' if r.ok else '✗'} {r.retcode_text}")
-        QTimer.singleShot(0, self.refresh_positions)   # 延迟重绘，避免销毁正在拖动的标签
+        def work():
+            positions = {p.ticket: p for p in self.trader.positions()}
+            p = positions.get(ticket)
+            if p is None:
+                return None
+            sl, tp = p.sl, p.tp
+            if role == "sl":
+                sl = price
+            else:
+                tp = price
+            return self.trader.set_sl_tp(ticket, sl, tp)
+
+        def done(r, err):
+            if err is not None:
+                self._msg(f"设{'止损' if role == 'sl' else '止盈'} ✗ {err}")
+                return
+            if r is None:
+                return
+            self._msg(f"设{'止损' if role == 'sl' else '止盈'} {'✓' if r.ok else '✗'} {r.retcode_text}")
+            QTimer.singleShot(0, self.refresh_positions)   # 延迟重绘，避免销毁正在拖动的标签
+
+        self._run_trade_async(work, done)
 
     def _cancel_sltp(self, ticket, role):
-        positions = {p.ticket: p for p in self.trader.positions()}
-        p = positions.get(ticket)
-        if p is None:
-            return
-        sl, tp = p.sl, p.tp
-        if role == "sl":
-            sl = 0.0
-        else:
-            tp = 0.0
-        r = self.trader.set_sl_tp(ticket, sl, tp)
-        self._msg(f"取消{'止损' if role == 'sl' else '止盈'} {'✓' if r.ok else '✗'} {r.retcode_text}")
-        QTimer.singleShot(0, self.refresh_positions)   # 延迟重绘，避免销毁正在点击的标签
+        def work():
+            positions = {p.ticket: p for p in self.trader.positions()}
+            p = positions.get(ticket)
+            if p is None:
+                return None
+            sl, tp = p.sl, p.tp
+            if role == "sl":
+                sl = 0.0
+            else:
+                tp = 0.0
+            return self.trader.set_sl_tp(ticket, sl, tp)
+
+        def done(r, err):
+            if err is not None:
+                self._msg(f"取消{'止损' if role == 'sl' else '止盈'} ✗ {err}")
+                return
+            if r is None:
+                return
+            self._msg(f"取消{'止损' if role == 'sl' else '止盈'} {'✓' if r.ok else '✗'} {r.retcode_text}")
+            QTimer.singleShot(0, self.refresh_positions)   # 延迟重绘，避免销毁正在点击的标签
+
+        self._run_trade_async(work, done)
 
     def _modify_order(self, ticket, price):
         """拖动挂单按钮松手：修改挂单价格。"""
-        r = self.trader.modify_pending(ticket, price)
-        self._msg(f"改挂单 {'✓' if r.ok else '✗'} {r.retcode_text}")
-        QTimer.singleShot(0, self.refresh_positions)
+        def work():
+            return self.trader.modify_pending(ticket, price)
+
+        def done(r, err):
+            if err is not None:
+                self._msg(f"改挂单 ✗ {err}")
+                return
+            self._msg(f"改挂单 {'✓' if r.ok else '✗'} {r.retcode_text}")
+            QTimer.singleShot(0, self.refresh_positions)
+
+        self._run_trade_async(work, done)
 
     def _cancel_order(self, ticket):
         """点击挂单标签上的 ×：撤掉该挂单。"""
-        r = self.trader.cancel(ticket)
-        self._msg(f"撤单 {'✓' if r.ok else '✗'} {r.retcode_text}")
-        QTimer.singleShot(0, self.refresh_positions)
+        def work():
+            return self.trader.cancel(ticket)
+
+        def done(r, err):
+            if err is not None:
+                self._msg(f"撤单 ✗ {err}")
+                return
+            self._msg(f"撤单 {'✓' if r.ok else '✗'} {r.retcode_text}")
+            QTimer.singleShot(0, self.refresh_positions)
+
+        self._run_trade_async(work, done)
 
     def refresh_deals(self):
         for item in self.deal_items:
@@ -2699,14 +2843,26 @@ class ChartWindow(QMdiSubWindow):
         act_alert = menu.addAction(f"预警 {'上方' if above else '下方'} @ {price:.2f}")
         chosen = menu.exec(self.plot.viewport().mapToGlobal(pos))
         if chosen == act_order:
+            vol = self._volume()
             if above:
                 sl, tp = self._default_sltp_prices(False, ref_price=price)
-                r = self.trader.sell_limit(self._volume(), price, sl=sl, tp=tp, comment="ctx_sell_limit")
-                self._msg(f"卖出限价 @ {price:.2f} {'✓' if r.ok else '✗'} {r.retcode_text}")
+                def work():
+                    return self.trader.sell_limit(vol, price, sl=sl, tp=tp, comment="ctx_sell_limit")
+                label = f"卖出限价 @ {price:.2f}"
             else:
                 sl, tp = self._default_sltp_prices(True, ref_price=price)
-                r = self.trader.buy_limit(self._volume(), price, sl=sl, tp=tp, comment="ctx_buy_limit")
-                self._msg(f"买入限价 @ {price:.2f} {'✓' if r.ok else '✗'} {r.retcode_text}")
+                def work():
+                    return self.trader.buy_limit(vol, price, sl=sl, tp=tp, comment="ctx_buy_limit")
+                label = f"买入限价 @ {price:.2f}"
+
+            def done(r, err, _label=label):
+                if err is not None:
+                    self._msg(f"{_label} ✗ {err}")
+                    return
+                self._msg(f"{_label} {'✓' if r.ok else '✗'} {r.retcode_text}")
+                self.refresh_positions()
+
+            self._run_trade_async(work, done)
         elif chosen == act_alert:
             if self.add_alert:
                 self.add_alert(self.symbol, price, above)
@@ -4612,26 +4768,37 @@ class MainWindow(QMainWindow):
         if cw is None:
             return
         sym = cw.symbol
-        pos = [p for p in self.manager.all_positions()
-               if p.symbol == sym and (p.type == 0) == is_long]
-        if not pos:
-            self.statusBar().showMessage(f"{sym} 无该方向持仓", 3000)
-            return
-        ok = 0
-        for p in pos:
-            try:
-                r = self.trader.close(p.ticket)
-                if r.ok:
-                    ok += 1
-            except Exception:
-                pass
-        self.statusBar().showMessage(f"{sym} 全部{'多' if is_long else '空'}平 {ok}/{len(pos)}", 5000)
-        for cw in self.charts.values():
-            try:
-                cw.refresh_positions()
-            except Exception:
-                pass
-        self._refresh_panels()
+
+        def work():
+            pos = [p for p in self.manager.all_positions()
+                   if p.symbol == sym and (p.type == 0) == is_long]
+            ok = 0
+            for p in pos:
+                try:
+                    r = self.trader.close(p.ticket)
+                    if r.ok:
+                        ok += 1
+                except Exception:
+                    pass
+            return len(pos), ok
+
+        def done(res, err):
+            if err is not None:
+                self.statusBar().showMessage(f"{sym} 全部{'多' if is_long else '空'}平 ✗ {err}", 5000)
+                return
+            n, ok = res
+            if n == 0:
+                self.statusBar().showMessage(f"{sym} 无该方向持仓", 3000)
+            else:
+                self.statusBar().showMessage(f"{sym} 全部{'多' if is_long else '空'}平 {ok}/{n}", 5000)
+            for c in self.charts.values():
+                try:
+                    c.refresh_positions()
+                except Exception:
+                    pass
+            self._refresh_panels()
+
+        mt5_background().submit(work, done)
 
     def _on_volume_double(self):
         if self._text_input_focused():
@@ -5148,15 +5315,22 @@ class MainWindow(QMainWindow):
             if self.replay_chart is not None:
                 self.replay_chart.refresh()
             return
-        if is_order:
-            r = self.trader.cancel(ticket)
-            self.statusBar().showMessage(f"撤单 {'✓' if r.ok else '✗'} {r.retcode_text}", 5000)
-        else:
-            r = self.trader.close(ticket)
-            self.statusBar().showMessage(f"平仓 {'✓' if r.ok else '✗'} {r.retcode_text}", 5000)
-        QTimer.singleShot(0, self._refresh_panels)
-        for cw in self.charts.values():
-            cw.refresh_positions()
+        def work():
+            return self.trader.cancel(ticket) if is_order else self.trader.close(ticket)
+
+        def done(r, err):
+            if err is not None:
+                self.statusBar().showMessage(f"{'撤单' if is_order else '平仓'} ✗ {err}", 5000)
+                return
+            self.statusBar().showMessage(f"{'撤单' if is_order else '平仓'} {'✓' if r.ok else '✗'} {r.retcode_text}", 5000)
+            QTimer.singleShot(0, self._refresh_panels)
+            for c in self.charts.values():
+                try:
+                    c.refresh_positions()
+                except Exception:
+                    pass
+
+        mt5_background().submit(work, done)
 
     def refresh_history_panel(self):
         rows = []
