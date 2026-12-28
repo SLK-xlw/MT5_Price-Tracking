@@ -2074,8 +2074,30 @@ class ChartWindow(QMdiSubWindow):
                     self.prices = np.concatenate([self.prices, mid])
                     self.last_bid = float(bid[keep][-1])
                     self.last_ask = float(ask[keep][-1])
+                    # 跨天（或隔了几天的周末后重新有 tick）：tick 数组只保留「今天」的。
+                    # 昨天及更早的 tick 归历史 LOD（K线 / 历史 tick 路径）显示；不然昨天的
+                    # tick 曲线还会和昨天的历史 K 线同时画出来 → 重叠。
+                    day_changed = False
+                    try:
+                        today0 = self._server_midnight_ms()
+                        if int(self.times_msc[0]) < today0:
+                            mask = self.times_msc >= today0
+                            if mask.any():
+                                self.times_msc = self.times_msc[mask]
+                                self.prices = self.prices[mask]
+                                day_changed = True
+                    except Exception:
+                        pass
                     self.redraw()
-                    if getattr(self, "lod_mode", "auto") != "auto":
+                    if day_changed:
+                        # 新的一天：按当前视野重载历史（昨天变成 LOD K线/历史tick），再刷新分隔线和日历标记
+                        self._refresh_hist_view(force=True)
+                        try:
+                            self.refresh_day_separators(force=True)
+                        except Exception:
+                            pass
+                        self._refresh_cal_marks()
+                    elif getattr(self, "lod_mode", "auto") != "auto":
                         # 固定 LOD 时 K 线/整段 tick 来自按视野快照的拉取 → 有行情时每秒左右刷新一次
                         tnow = time.monotonic()
                         if tnow - getattr(self, "_hist_live_ts", 0.0) > 1.0:
