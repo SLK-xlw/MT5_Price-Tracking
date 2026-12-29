@@ -1529,6 +1529,25 @@ class CalendarMarkItem(pg.GraphicsObject):
             p.drawLine(QPointF(x, y0), QPointF(x, y1))
 
 
+def local_position_profit(p, tick, contract_size):
+    """用最新 tick 在本地估算持仓浮动盈亏（跟 MT5 的 profit 口径一致：多单按 bid 平、空单按 ask 平）。
+
+    只用于界面实时显示 —— 最终结算 / 已实现盈亏仍以 MT5 返回的成交数据为准。
+    """
+    try:
+        vol = float(p.volume)
+        op = float(p.price_open)
+        cs = float(contract_size)
+        if int(p.type) == 0:
+            return (float(tick.bid) - op) * vol * cs
+        return (op - float(tick.ask)) * vol * cs
+    except Exception:
+        try:
+            return float(p.profit)
+        except Exception:
+            return 0.0
+
+
 class ChartWindow(QMdiSubWindow):
     """单个品种的纯价格路径子窗口（缩放/平移由 pyqtgraph 内置）。"""
 
@@ -1770,7 +1789,7 @@ class ChartWindow(QMdiSubWindow):
         self.pos_timer.timeout.connect(self.refresh_positions)
         self.pos_timer.timeout.connect(self.refresh_deals)
         self.pos_timer.timeout.connect(self.refresh_alerts)
-        self.pos_timer.start(2000)
+        self.pos_timer.start(500)   # 浮盈标签 / 成交箭头等刷新更快（本地算 PnL，成本 ~2ms）
         self.refresh_positions()
         self.refresh_deals()
         self.refresh_alerts()
@@ -2637,7 +2656,8 @@ class ChartWindow(QMdiSubWindow):
                 # 入场订单线（实线）+ 标签栏：× 手数 浮盈（可点击平仓）
                 line = pg.InfiniteLine(angle=0, pos=entry, pen=pg.mkPen(color, width=2))
                 tk = self.manager.current_tick(self.symbol)
-                cur = (float(tk.bid) + float(tk.ask)) / 2.0 if tk else p.price_open
+                # 与 MT5 的 profit 同口径：多单按 bid 平、空单按 ask 平
+                cur = (float(tk.bid) if p.type == 0 else float(tk.ask)) if tk else p.price_open
                 pnl = self._pos_profit(p, cur)
                 lbl_color = "#00e676" if pnl >= 0 else "#ff5252"   # 浮盈绿 / 浮亏红
                 line.label = ClickableLabel(line, text=f"× {p.volume} {pnl:+.2f}",
@@ -3821,7 +3841,7 @@ class MainWindow(QMainWindow):
 
         self.pos_panel_timer = QTimer(self)
         self.pos_panel_timer.timeout.connect(self._refresh_panels)
-        self.pos_panel_timer.start(1000)
+        self.pos_panel_timer.start(250)   # 订单表/盈亏图「浮动」更快刷新（本地按最新 tick 算）
         self._refresh_panels()
 
         self.alert_timer = QTimer(self)
@@ -3978,6 +3998,40 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.information(self, "更新完成",
                                     "更新完成，请手动关闭后重新运行 chart_app.py 生效。")
+
+    def _symbol_contract_size(self, symbol):
+        """合约大小（缓存）：本地算浮动盈亏用。"""
+        cache = getattr(self, "_contract_size_cache", None)
+        if cache is None:
+            cache = self._contract_size_cache = {}
+        if symbol not in cache:
+            try:
+                si = self.manager.symbol_info(symbol)
+                cache[symbol] = float(si.trade_contract_size) if si is not None else 1.0
+            except Exception:
+                cache[symbol] = 1.0
+        return cache[symbol]
+
+    def _local_floating_total(self):
+        """本地按最新 tick 估算全部持仓的浮动盈亏（不再用 MT5 的 p.profit 字段，显示更新更快）。"""
+        total = 0.0
+        tc = {}
+        try:
+            for p in self.manager.all_positions():
+                sym = p.symbol
+                if sym not in tc:
+                    try:
+                        tc[sym] = self.manager.current_tick(sym)
+                    except Exception:
+                        tc[sym] = None
+                tk = tc.get(sym)
+                if tk is None:
+                    total += float(getattr(p, "profit", 0.0) or 0.0)
+                else:
+                    total += local_position_profit(p, tk, self._symbol_contract_size(sym))
+        except Exception:
+            pass
+        return total
 
     def _refresh_panels(self):
         self.refresh_positions_panel()
@@ -5298,9 +5352,22 @@ class MainWindow(QMainWindow):
                 order_rows.append((cells, o.ticket, o.is_buy))
         else:
             account_info = self.manager.account()
+            _tc = {}
             for p in self.manager.all_positions():
+                cur_price, prof = p.price_current, p.profit
+                try:
+                    sym = p.symbol
+                    if sym not in _tc:
+                        _tc[sym] = self.manager.current_tick(sym)
+                    tk = _tc.get(sym)
+                    if tk is not None:
+                        # 现价 / 盈亏都在本地按最新 tick 算（MT5 的 p.profit / price_current 刷新有延迟）
+                        cur_price = float(tk.bid) if p.type == 0 else float(tk.ask)
+                        prof = local_position_profit(p, tk, self._symbol_contract_size(sym))
+                except Exception:
+                    pass
                 cells = [p.symbol, self.TYPE_TEXT.get(p.type, str(p.type)), f"{p.volume}",
-                         f"{p.price_open}", f"{p.price_current}", f"{p.profit:.2f}",
+                         f"{p.price_open}", f"{cur_price}", f"{prof:.2f}",
                          f"{p.sl}" if p.sl else "-", f"{p.tp}" if p.tp else "-"]
                 pos_rows.append((cells, p.ticket, p.type == 0))
             for o in self.manager.all_orders():
@@ -5987,7 +6054,7 @@ class MainWindow(QMainWindow):
             ys.append(running)
         floating = 0.0
         if day == today:
-            floating = sum(p.profit for p in self.manager.all_positions())
+            floating = self._local_floating_total()   # 本地按最新 tick 算（比 MT5 的 p.profit 快）
             xs.append(time.time())
             ys.append(running + floating)
         return xs, ys, running, floating
