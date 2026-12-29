@@ -549,9 +549,26 @@ class DragZoomDateAxis(pg.DateAxisItem):
                 if dx != 0:
                     factor = 1.0 + dx * 0.005
                     vb.scaleBy(s=(factor, 1.0))
+                    try:
+                        vb.disableAutoRange()   # 手动缩放后别再被自动范围拉回去（盈亏图表每秒刷新）
+                    except Exception:
+                        pass
                     ev.accept()
                     return
         super().mouseDragEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev):
+        """（可选）双击坐标轴 → 恢复自动缩放（盈亏图表打开了这个开关）。"""
+        if getattr(self, "double_click_resets_auto", False) and ev.button() == Qt.LeftButton:
+            vb = self.linkedView()
+            if vb is not None:
+                try:
+                    vb.enableAutoRange(axis="xy", enable=True)
+                except Exception:
+                    pass
+                ev.accept()
+                return
+        super().mouseDoubleClickEvent(ev)
 
 
 class DragZoomPriceAxis(pg.AxisItem):
@@ -565,9 +582,26 @@ class DragZoomPriceAxis(pg.AxisItem):
                 if dy != 0:
                     factor = 1.0 + dy * 0.005
                     vb.scaleBy(s=(1.0, factor))
+                    try:
+                        vb.disableAutoRange()   # 手动缩放后别再被自动范围拉回去
+                    except Exception:
+                        pass
                     ev.accept()
                     return
         super().mouseDragEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev):
+        """（可选）双击坐标轴 → 恢复自动缩放。"""
+        if getattr(self, "double_click_resets_auto", False) and ev.button() == Qt.LeftButton:
+            vb = self.linkedView()
+            if vb is not None:
+                try:
+                    vb.enableAutoRange(axis="xy", enable=True)
+                except Exception:
+                    pass
+                ev.accept()
+                return
+        super().mouseDoubleClickEvent(ev)
 
 
 class CornerHandle(QGraphicsRectItem):
@@ -4901,9 +4935,15 @@ class MainWindow(QMainWindow):
         self.equity_pnl_label.setContentsMargins(6, 2, 6, 2)
         self.equity_pnl_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         eq_lay.addWidget(self.equity_pnl_label)
-        eq_axis = pg.DateAxisItem(orientation="bottom", utcOffset=-2 * 3600)
+        eq_axis = DragZoomDateAxis(orientation="bottom", utcOffset=-2 * 3600)
+        eq_axis.double_click_resets_auto = True
         self.eq_axis = eq_axis   # 给「个性化 → 时间显示」切换用
-        self.equity_plot = pg.PlotWidget(axisItems={"bottom": eq_axis})
+        eq_y_axis = DragZoomPriceAxis(orientation="left")
+        eq_y_axis.double_click_resets_auto = True
+        self.eq_y_axis = eq_y_axis
+        self.equity_plot = pg.PlotWidget(axisItems={"bottom": eq_axis, "left": eq_y_axis})
+        eq_axis.setToolTip("左键左右拖动 = 横向缩放；双击 = 恢复自动缩放")
+        eq_y_axis.setToolTip("左键上下拖动 = 纵向缩放；双击 = 恢复自动缩放")
         self.equity_plot.setBackground("#0d0d0d")
         self.equity_plot.setLabel("left", "净值")
         self.equity_plot.setLabel("bottom", "时间")
@@ -5952,7 +5992,15 @@ class MainWindow(QMainWindow):
             ys.append(running + floating)
         return xs, ys, running, floating
 
+    def _equity_reset_autorange(self):
+        """换日期 / 换模式 → 重新自动缩放（之前手动拖过的视野也一起复位）。"""
+        try:
+            self.equity_plot.getPlotItem().vb.enableAutoRange(axis="xy", enable=True)
+        except Exception:
+            pass
+
     def _on_equity_date_changed(self, *args):
+        self._equity_reset_autorange()
         self._update_equity_curve()
 
     def _on_equity_mode_changed(self):
@@ -5960,6 +6008,7 @@ class MainWindow(QMainWindow):
             self.equity_date.setEnabled(self.equity_mode.currentData() == "today")
         except Exception:
             pass
+        self._equity_reset_autorange()
         self._update_equity_curve()
 
     def _replay_order(self, direction):
