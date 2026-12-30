@@ -21,7 +21,7 @@ from datetime import datetime, timezone, timedelta
 import numpy as np
 
 from PySide6.QtCore import Qt, QTimer, QRectF, QByteArray, Signal, QDate, QPointF, QEvent, QPoint, QUrl, QObject
-from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen, QPolygonF, QCursor, QDesktopServices, QBrush
+from PySide6.QtGui import QShortcut, QKeySequence, QColor, QPainter, QPen, QPolygonF, QCursor, QDesktopServices, QBrush, QPainterPath
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QListWidget, QPushButton, QMdiArea, QMdiSubWindow, QDockWidget, QToolBar,
@@ -924,15 +924,22 @@ class DensityBox(pg.GraphicsObject):
         if mx <= 0:
             return
         dy = b.height() / n
-        p.setPen(Qt.NoPen)
+        # 每档一条水平线（1px cosmetic 笔）—— 比画一堆小矩形省事很多，档数可以开得密
+        path = QPainterPath()
         for i in range(n):
             c = float(self._counts[i])
             if c <= 0:
                 continue
             w = b.width() * c / mx
-            r = QRectF(b.left(), self._y0 + i * dy, w, dy * 0.86)
-            p.setBrush(QBrush(QColor(77, 166, 255, 160)))
-            p.drawRect(r)
+            ym = self._y0 + (i + 0.5) * dy
+            path.moveTo(b.left(), ym)
+            path.lineTo(b.left() + w, ym)
+        pen3 = QPen(QColor(77, 166, 255, 210))
+        pen3.setWidthF(1.0)
+        pen3.setCosmetic(True)
+        p.setPen(pen3)
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
         # POC：次数最多的价位，画一条水平虚线
         try:
             im = int(self._counts.argmax())
@@ -2527,7 +2534,30 @@ class ChartWindow(QMdiSubWindow):
             if len(sel) == 0:
                 self._msg("选区密度：框内没有 tick（价位区间不含成交价）")
                 return
-            n = 40
+            # 分档数不再固定 40：按「选区在屏幕上的像素高度」≈ 1 档/px，且粒度不低于品种最小价位 point。
+            # 画法是每档一条 1px 水平线，所以档数密一些也不费性能。
+            try:
+                si = self.manager.symbol_info(self.symbol)
+                point = float(si.point) if si is not None else 0.01
+            except Exception:
+                point = 0.01
+            yspan = float(y1 - y0)
+            n_px = 0
+            try:
+                vy0, vy1 = self.vb.viewRange()[1]
+                vh = float(vy1 - vy0)
+                if vh > 0:
+                    n_px = int(round((yspan / vh) * max(1, self.vb.height())))
+            except Exception:
+                n_px = 0
+            n = n_px if n_px > 0 else 40
+            n = max(8, min(n, 800))           # 线最多 800 条（再密也看不出来）
+            try:
+                if point > 0:
+                    n = min(n, max(4, int(round(yspan / point))))
+            except Exception:
+                pass
+            n = max(4, int(n))
             counts, _edges = np.histogram(sel, bins=n, range=(y0, y1))
             old = getattr(self, "_density_box_item", None)
             if old is not None:
