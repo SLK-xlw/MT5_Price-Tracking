@@ -880,6 +880,73 @@ class DrawRect(QGraphicsRectItem):
         self.vb._save_rects()
 
 
+class DensityBox(pg.GraphicsObject):
+    """选区密度：框选的时间×价格范围内，按价格分档统计 tick 次数 → 横向柱（毛刺）。"""
+
+    def __init__(self, x0, x1, y0, y1, counts):
+        super().__init__()
+        self._x0, self._x1 = float(min(x0, x1)), float(max(x0, x1))
+        self._y0, self._y1 = float(min(y0, y1)), float(max(y0, y1))
+        self._counts = np.asarray(counts, dtype=np.float64)
+        self._bounds = QRectF(self._x0, self._y0,
+                              max(self._x1 - self._x0, 1e-9), max(self._y1 - self._y0, 1e-9))
+        self.setZValue(1.7)
+        try:
+            total = int(self._counts.sum())
+            n = len(self._counts)
+            if n and self._counts.max() > 0:
+                i = int(self._counts.argmax())
+                poc = self._y0 + (i + 0.5) * (self._y1 - self._y0) / n
+                self.setToolTip(f"选区密度：{total} 个 tick；峰值 {int(self._counts.max())} 次 @ {poc:.2f}（POC）")
+        except Exception:
+            pass
+
+    def boundingRect(self):
+        return self._bounds
+
+    def paint(self, p, *args):
+        b = self._bounds
+        if b.width() <= 0 or b.height() <= 0:
+            return
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(QColor(255, 179, 0, 18)))
+        p.drawRect(b)
+        pen = QPen(QColor("#ffb300"))
+        pen.setWidth(1)
+        pen.setCosmetic(True)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(b)
+        n = len(self._counts)
+        if n == 0:
+            return
+        mx = float(self._counts.max())
+        if mx <= 0:
+            return
+        dy = b.height() / n
+        p.setPen(Qt.NoPen)
+        for i in range(n):
+            c = float(self._counts[i])
+            if c <= 0:
+                continue
+            w = b.width() * c / mx
+            r = QRectF(b.left(), self._y0 + i * dy, w, dy * 0.86)
+            p.setBrush(QBrush(QColor(77, 166, 255, 160)))
+            p.drawRect(r)
+        # POC：次数最多的价位，画一条水平虚线
+        try:
+            im = int(self._counts.argmax())
+            yp = self._y0 + (im + 0.5) * dy
+            pen2 = QPen(QColor("#ffd54f"))
+            pen2.setWidth(1)
+            pen2.setCosmetic(True)
+            pen2.setStyle(Qt.DashLine)
+            p.setPen(pen2)
+            p.drawLine(QPointF(b.left(), yp), QPointF(b.right(), yp))
+        except Exception:
+            pass
+
+
 class DrawViewBox(pg.ViewBox):
     """支持矩形画图的 ViewBox：点按起点、拖动松手为终点，淡黄色半透明填充；按品种长期保存（不再按天清除）。"""
     RECT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chart_rects.json")
@@ -891,6 +958,11 @@ class DrawViewBox(pg.ViewBox):
         self._rect_start = None
         self._rect_temp = None
         self.rect_items = []
+        self.density_mode = False     # 「选区密度」模式：拖一个框 → 框内按价位画 tick 次数
+        self._dens_start = None
+        self._dens_temp = None
+        self.density_items = []
+        self.on_density_drawn = None  # ChartWindow 设的回调：(xd0, xd1, y0, y1) → 计算并画密度
         self.load_rects()
         # 视野缩放/平移后，选中矩形的边中点手柄要跟着重新放到「可见部分的中点」
         self.sigRangeChanged.connect(self._on_view_range_changed_handles)
@@ -972,6 +1044,26 @@ class DrawViewBox(pg.ViewBox):
                 self.removeItem(self._rect_temp)
                 self._rect_temp = None
 
+    def set_density_mode(self, enabled):
+        """「选区密度」模式：拖一个框 → 松手回调 on_density_drawn。"""
+        self.density_mode = bool(enabled)
+        if not enabled:
+            self._dens_start = None
+            if self._dens_temp is not None:
+                try:
+                    self.removeItem(self._dens_temp)
+                except Exception:
+                    pass
+                self._dens_temp = None
+
+    def _mk_temp_dens(self, x0, y0, x1, y1):
+        r = QGraphicsRectItem(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+        r.setPen(pg.mkPen("#ffb300", width=1, style=Qt.DashLine))
+        r.setBrush(pg.mkBrush(255, 179, 0, 25))
+        r.setZValue(1.6)
+        self.addItem(r, ignoreBounds=True)
+        return r
+
     def _mk_temp_rect(self, x0, y0, x1, y1):
         r = QGraphicsRectItem(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
         r.setPen(pg.mkPen(None))
@@ -1003,6 +1095,11 @@ class DrawViewBox(pg.ViewBox):
                 pass
 
     def mousePressEvent(self, ev):
+        if self.density_mode and ev.button() == Qt.LeftButton:
+            pos = self.mapSceneToView(ev.scenePos())
+            self._dens_start = (pos.x(), pos.y())
+            ev.accept()
+            return
         if self.draw_mode and ev.button() == Qt.LeftButton:
             pos = self.mapSceneToView(ev.scenePos())
             self._rect_start = (pos.x(), pos.y())
@@ -1013,6 +1110,16 @@ class DrawViewBox(pg.ViewBox):
         super().mousePressEvent(ev)
 
     def mouseMoveEvent(self, ev):
+        if self.density_mode and self._dens_start is not None:
+            pos = self.mapSceneToView(ev.scenePos())
+            x0, y0 = self._dens_start
+            x1, y1 = pos.x(), pos.y()
+            if self._dens_temp is None:
+                self._dens_temp = self._mk_temp_dens(x0, y0, x1, y1)
+            else:
+                self._dens_temp.setRect(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+            ev.accept()
+            return
         if self.draw_mode and self._rect_start is not None:
             pos = self.mapSceneToView(ev.scenePos())
             x0, y0 = self._rect_start
@@ -1026,6 +1133,23 @@ class DrawViewBox(pg.ViewBox):
         super().mouseMoveEvent(ev)
 
     def mouseReleaseEvent(self, ev):
+        if self.density_mode and self._dens_start is not None:
+            pos = self.mapSceneToView(ev.scenePos())
+            x0, y0 = self._dens_start
+            x1, y1 = pos.x(), pos.y()
+            self._dens_start = None
+            if self._dens_temp is not None:
+                self.removeItem(self._dens_temp)
+                self._dens_temp = None
+            if abs(x1 - x0) > 0 and abs(y1 - y0) > 0:
+                cb = getattr(self, "on_density_drawn", None)
+                if cb is not None:
+                    try:
+                        cb(min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1))
+                    except Exception:
+                        pass
+            ev.accept()
+            return
         if self.draw_mode and self._rect_start is not None:
             pos = self.mapSceneToView(ev.scenePos())
             x0, y0 = self._rect_start
@@ -1619,6 +1743,7 @@ class ChartWindow(QMdiSubWindow):
         axis = DragZoomDateAxis(orientation="bottom", utcOffset=-2 * 3600)
         y_axis = DragZoomPriceAxis(orientation="right")
         self.vb = DrawViewBox(symbol=symbol)
+        self.vb.on_density_drawn = self._on_density_selection   # 选区密度：拖完框 → 回调
         self.plot = pg.PlotWidget(plotItem=DefaultViewPlotItem(axisItems={"bottom": axis, "right": y_axis}, viewBox=self.vb, default_view_fn=self.default_view))
         self.plot.showGrid(x=True, y=True, alpha=0.15)
         self.plot.setLabel("right", "价格")
@@ -1728,6 +1853,12 @@ class ChartWindow(QMdiSubWindow):
         self.rect_btn.setToolTip("点击开启/关闭画矩形（开启时按钮显示 ✓ 并变绿）")
         self.rect_btn.toggled.connect(self._toggle_rect_mode)
         strip_lay.addWidget(self.rect_btn)
+        self.density_box_btn = QPushButton("选区密度")
+        self.density_box_btn.setCheckable(True)
+        self.density_box_btn.setToolTip(
+            "点击开启/关闭选区密度：在图上拖一个框 → 框内按价位画 tick 次数（横向毛刺，POC 黄虚线）")
+        self.density_box_btn.toggled.connect(self._toggle_density_box_mode)
+        strip_lay.addWidget(self.density_box_btn)
         self.density_cb = QCheckBox("活跃度")
         self.density_cb.toggled.connect(self._toggle_density)
         strip_lay.addWidget(self.density_cb)
@@ -2334,8 +2465,85 @@ class ChartWindow(QMdiSubWindow):
             self.rect_btn.setStyleSheet(
                 "QPushButton { background-color: #2e7d32; color: #ffffff; padding: 5px 14px; }"
                 "QPushButton:hover { background-color: #388e3c; }")
+            try:
+                if getattr(self, "density_box_btn", None) is not None and self.density_box_btn.isChecked():
+                    self.density_box_btn.setChecked(False)   # 两个画图模式互斥
+            except Exception:
+                pass
         else:
             self.rect_btn.setStyleSheet("")
+
+    def _toggle_density_box_mode(self, enabled):
+        """「选区密度」按钮：开启后按画矩形的方式拖一个框，松手算出框内价位密度。"""
+        try:
+            self.density_box_btn.setText("✓ 选区密度" if enabled else "选区密度")
+            if enabled:
+                self.density_box_btn.setStyleSheet(
+                    "QPushButton { background-color: #2e7d32; color: #ffffff; padding: 5px 14px; }"
+                    "QPushButton:hover { background-color: #388e3c; }")
+                try:
+                    if self.rect_btn.isChecked():
+                        self.rect_btn.setChecked(False)
+                except Exception:
+                    pass
+                self.vb.set_density_mode(True)
+            else:
+                self.density_box_btn.setStyleSheet("")
+                self.vb.set_density_mode(False)
+        except Exception:
+            pass
+
+    def _on_density_selection(self, xd0, xd1, y0, y1):
+        """拖完选区框（显示坐标）→ 后台读该时间段的 tick → 统计价位分布 → 画 DensityBox。"""
+        try:
+            rx0 = float(self._ut(xd0))
+            rx1 = float(self._ut(xd1))
+            ms0 = int(rx0 * 1000) + SERVER_OFFSET_MS
+            ms1 = int(rx1 * 1000) + SERVER_OFFSET_MS
+            d0 = datetime.fromtimestamp(ms0 / 1000.0, tz=timezone.utc)
+            d1 = datetime.fromtimestamp(ms1 / 1000.0, tz=timezone.utc)
+            self._msg(f"选区密度：读取 {self.symbol} {d0:%m-%d %H:%M} ~ {d1:%m-%d %H:%M} 的 tick…")
+
+            def work():
+                return self.manager.ticks_range(self.symbol, d0, d1)
+
+            def done(tk, err):
+                if err is not None:
+                    self._msg(f"选区密度 ✗ {err}")
+                    return
+                self._build_density_box(xd0, xd1, y0, y1, tk)
+
+            mt5_background().submit(work, done)
+        except Exception:
+            pass
+
+    def _build_density_box(self, xd0, xd1, y0, y1, tk):
+        try:
+            if tk is None or len(tk) == 0:
+                self._msg("选区密度：该时间段没有 tick 数据")
+                return
+            mid = (tk["bid"].astype(np.float64) + tk["ask"].astype(np.float64)) / 2.0
+            sel = mid[(mid >= y0) & (mid <= y1)]
+            if len(sel) == 0:
+                self._msg("选区密度：框内没有 tick（价位区间不含成交价）")
+                return
+            n = 40
+            counts, _edges = np.histogram(sel, bins=n, range=(y0, y1))
+            old = getattr(self, "_density_box_item", None)
+            if old is not None:
+                try:
+                    self.plot.removeItem(old)
+                except Exception:
+                    pass
+            box = DensityBox(xd0, xd1, y0, y1, counts)
+            self.plot.addItem(box, ignoreBounds=True)
+            self._density_box_item = box
+            total = int(counts.sum())
+            i = int(counts.argmax())
+            poc = y0 + (i + 0.5) * (y1 - y0) / n
+            self._msg(f"选区密度：{total} 个 tick / {n} 档；峰值 {int(counts.max())} 次 @ {poc:.2f}")
+        except Exception:
+            pass
 
     def _toggle_density(self, enabled):
         if enabled:
