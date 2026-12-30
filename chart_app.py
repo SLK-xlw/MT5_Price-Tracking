@@ -891,6 +891,9 @@ class DensityBox(pg.GraphicsObject):
         self._bounds = QRectF(self._x0, self._y0,
                               max(self._x1 - self._x0, 1e-9), max(self._y1 - self._y0, 1e-9))
         self.setZValue(1.7)
+        self._refresh_tooltip()
+
+    def _refresh_tooltip(self):
         try:
             total = int(self._counts.sum())
             n = len(self._counts)
@@ -898,8 +901,21 @@ class DensityBox(pg.GraphicsObject):
                 i = int(self._counts.argmax())
                 poc = self._y0 + (i + 0.5) * (self._y1 - self._y0) / n
                 self.setToolTip(f"选区密度：{total} 个 tick；峰值 {int(self._counts.max())} 次 @ {poc:.2f}（POC）")
+            else:
+                self.setToolTip("选区密度：暂无 tick")
         except Exception:
             pass
+
+    def set_counts(self, counts, x1=None):
+        """新 tick 进来后更新计数（不重建这个 item）；传 x1 则右边也跟着延伸。"""
+        if x1 is not None and float(x1) > self._x1:
+            self._x1 = float(x1)
+            self._bounds = QRectF(self._x0, self._y0,
+                                  max(self._x1 - self._x0, 1e-9), max(self._y1 - self._y0, 1e-9))
+            self.prepareGeometryChange()
+        self._counts = np.asarray(counts, dtype=np.float64)
+        self._refresh_tooltip()
+        self.update()
 
     def boundingRect(self):
         return self._bounds
@@ -934,7 +950,7 @@ class DensityBox(pg.GraphicsObject):
             ym = self._y0 + (i + 0.5) * dy
             path.moveTo(b.left(), ym)
             path.lineTo(b.left() + w, ym)
-        pen3 = QPen(QColor(77, 166, 255, 210))
+        pen3 = QPen(QColor(77, 166, 255, 102))   # 40% 不透明（alpha 102/255），不挡价格路径
         pen3.setWidthF(1.0)
         pen3.setCosmetic(True)
         p.setPen(pen3)
@@ -2265,6 +2281,10 @@ class ChartWindow(QMdiSubWindow):
                     self.prices = np.concatenate([self.prices, mid])
                     self.last_bid = float(bid[keep][-1])
                     self.last_ask = float(ask[keep][-1])
+                    try:
+                        self._update_density_on_new_ticks(tm, mid)   # 选区密度：新 tick 进来累加
+                    except Exception:
+                        pass
                     # 跨天（或隔了几天的周末后重新有 tick）：tick 数组只保留「今天」的。
                     # 昨天及更早的 tick 归历史 LOD（K线 / 历史 tick 路径）显示；不然昨天的
                     # tick 曲线还会和昨天的历史 K 线同时画出来 → 重叠。
@@ -2509,6 +2529,9 @@ class ChartWindow(QMdiSubWindow):
             ms1 = int(rx1 * 1000) + SERVER_OFFSET_MS
             d0 = datetime.fromtimestamp(ms0 / 1000.0, tz=timezone.utc)
             d1 = datetime.fromtimestamp(ms1 / 1000.0, tz=timezone.utc)
+            last_ms = int(self.times_msc[-1]) if (self.times_msc is not None and len(self.times_msc)) else 0
+            # 选区右边画到最新 tick 附近 → 视为「实时选区」：新 tick 进来会一直累加、框往右延伸
+            live = bool(last_ms and ms1 >= last_ms - 5000)
             self._msg(f"选区密度：读取 {self.symbol} {d0:%m-%d %H:%M} ~ {d1:%m-%d %H:%M} 的 tick…")
 
             def work():
@@ -2518,13 +2541,43 @@ class ChartWindow(QMdiSubWindow):
                 if err is not None:
                     self._msg(f"选区密度 ✗ {err}")
                     return
-                self._build_density_box(xd0, xd1, y0, y1, tk)
+                self._build_density_box(xd0, xd1, y0, y1, tk, ms0, ms1, live)
 
             mt5_background().submit(work, done)
         except Exception:
             pass
 
-    def _build_density_box(self, xd0, xd1, y0, y1, tk):
+    def _update_density_on_new_ticks(self, tm, mid):
+        """新 tick 进来：落在选区的时间×价格范围内就累加计数；live 选区右边同时延伸到最新。"""
+        try:
+            sel = getattr(self, "_density_sel", None)
+            box = getattr(self, "_density_box_item", None)
+            if sel is None or box is None:
+                return
+            tm = np.asarray(tm, dtype=np.int64)
+            mid = np.asarray(mid, dtype=np.float64)
+            if len(tm) == 0:
+                return
+            grew = False
+            if sel.get("live"):
+                mm = int(tm.max())
+                if mm > sel["ms1"]:
+                    sel["ms1"] = mm
+                    sel["x1d"] = float(self._ct((mm - SERVER_OFFSET_MS) / 1000.0))
+                    grew = True
+            m = (tm >= sel["ms0"]) & (tm <= sel["ms1"]) & (mid >= sel["y0"]) & (mid <= sel["y1"])
+            added = False
+            if m.any():
+                add, _ = np.histogram(mid[m], bins=int(sel["n"]), range=(sel["y0"], sel["y1"]))
+                if int(add.sum()) > 0:
+                    sel["counts"] = sel["counts"] + add
+                    added = True
+            if added or grew:
+                box.set_counts(sel["counts"], x1=sel["x1d"])
+        except Exception:
+            pass
+
+    def _build_density_box(self, xd0, xd1, y0, y1, tk, ms0=None, ms1=None, live=False):
         try:
             if tk is None or len(tk) == 0:
                 self._msg("选区密度：该时间段没有 tick 数据")
@@ -2568,10 +2621,17 @@ class ChartWindow(QMdiSubWindow):
             box = DensityBox(xd0, xd1, y0, y1, counts)
             self.plot.addItem(box, ignoreBounds=True)
             self._density_box_item = box
+            self._density_sel = {"x0d": float(xd0), "x1d": float(xd1),
+                                 "y0": float(y0), "y1": float(y1),
+                                 "ms0": int(ms0) if ms0 is not None else 0,
+                                 "ms1": int(ms1) if ms1 is not None else 0,
+                                 "n": int(n), "counts": counts.astype(np.float64).copy(),
+                                 "live": bool(live)}
             total = int(counts.sum())
             i = int(counts.argmax())
             poc = y0 + (i + 0.5) * (y1 - y0) / n
-            self._msg(f"选区密度：{total} 个 tick / {n} 档；峰值 {int(counts.max())} 次 @ {poc:.2f}")
+            self._msg(f"选区密度：{total} 个 tick / {n} 档；峰值 {int(counts.max())} 次 @ {poc:.2f}"
+                      + ("（实时：新 tick 会继续累加）" if live else ""))
         except Exception:
             pass
 
