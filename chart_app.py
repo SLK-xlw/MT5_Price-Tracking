@@ -2270,11 +2270,20 @@ class ChartWindow(QMdiSubWindow):
             last_ms = int(self.times_msc[-1])
             new = self.manager.new_ticks(self.symbol, last_ms)
             if new is not None and len(new):
-                tm = new["time_msc"].astype(np.int64)
+                tm_all = new["time_msc"].astype(np.int64)
                 bid = new["bid"].astype(np.float64)
                 ask = new["ask"].astype(np.float64)
-                keep = tm > last_ms   # copy_ticks_range 是闭区间，过滤掉已存在的
-                tm = tm[keep]
+                # MT5 copy_ticks_range 会把 start 截到整秒 → 会带回同一秒里已经收过的 tick。
+                # 以前把原始 new 原样 save_ticks → 每秒内的旧 tick 被重复追加（tick_data 重复的根因）。
+                # 现在只保留真正新的：> last_ms；同毫秒的按「已有条数」跳过已收的、保留多出来的。
+                keep = tm_all > last_ms
+                eq_idx = np.flatnonzero(tm_all == last_ms)
+                if len(eq_idx):
+                    have = int(np.count_nonzero(self.times_msc == last_ms))
+                    extra = eq_idx[have:]
+                    if len(extra):
+                        keep[extra] = True
+                tm = tm_all[keep]
                 mid = (bid[keep] + ask[keep]) / 2.0
                 if len(tm):
                     self.times_msc = np.concatenate([self.times_msc, tm])
@@ -2315,7 +2324,8 @@ class ChartWindow(QMdiSubWindow):
                             self._hist_live_ts = tnow
                             self._refresh_hist_view(force=True)
                     try:
-                        self.manager.save_ticks(self.symbol, new, overwrite=False)
+                        # 只存真正新的 tick（new[keep]）——不能存原始 new：同一秒里已收过的会被重复追加
+                        self.manager.save_ticks(self.symbol, new[keep], overwrite=False)
                     except Exception:
                         pass
         except Exception:

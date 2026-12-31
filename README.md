@@ -108,6 +108,7 @@ pip install -r requirements.txt
 - 标签页可**拖出**（拖出标签栏）变成独立窗口，或右击标签 →「脱离标签页」；独立窗口可拖到其它屏幕，右击窗口顶部工具条 →「复原（停靠回主窗口标签页）」；
 - 窗口布局保存修复：**标签页模式 / 自由窗口模式也跟着存**（`tabbed`）；自由窗口模式下各图的位置和大小存在 `charts`（标签页模式时子窗口几何都是铺满，不再用它覆盖自由布局——会记住上次的自由布局，切回来/重启后原样恢复）；等主窗口 show、布局稳定后才套用几何（避免 `_clamp_to_mdi` 在布局前把位置夹回 (0,0)）；**脱离标签页的独立窗口也保存**（`detached`，屏幕坐标，重启后照样是独立窗口）；当前激活的标签也记住（`active`）；旧版存档才做的 dock 迁移（回放/财经日历）加了版本判断，新版存档以用户自己拖的布局为准，不再被强行改回去；
 - `tick_data/`、`chart_rects.json`、`chart_layout.json`、`chart_update.json`、`chart_zip_version.json` 属于本机数据 / 运行状态，未纳入 git，运行后自动生成（打开品种 / 回放时自动从本机 MT5 拉取当天 tick 数据）；
+- tick 落盘（`manager.save_ticks`）：`poll()` 只保存**过滤后的新 tick** `new[keep]`——MT5 的 `copy_ticks_range(start)` 会把开始时间截到整秒，每次都会把同一秒里已经收过的 tick 再带回来，以前把原始 `new` 原样 append 导致 `tick_data` 每天重复几十万行（2026-12-16~31 的 XAUUSD 已用 MT5 源数据重建：3263 万 → 2710 万行）；同毫秒重复 tick 按「已有条数」跳过已收的、保留多出来的；
 - 顶栏「检查更新」按钮：启动后自动检查 GitHub 有没有新版本——有 `.git` 的 clone 副本走 `git fetch`，点击后 `git pull --ff-only`；ZIP 下载的副本（没有 `.git`，或电脑没装 git）自动改用 `deploy.py` 的 ZIP 更新（公开仓库，免登录免 token；可选配置 `chart_update.json` 的 `zip_path`）。有更新显示绿色「有新的更新」，点击就下载 ZIP 覆盖程序文件（保留本机数据）并询问是否立即重启生效；没有则显示「无更新」；之后每 10 分钟自动复查一次；
 
 ### 常见问题
