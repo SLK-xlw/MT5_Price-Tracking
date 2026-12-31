@@ -1227,6 +1227,31 @@ class RangeSlider(QSlider):
         p.end()
 
 
+def _remove_plot_item(plot, item):
+    """从图表移除一项，但先把挂在它下面的标签子项摘掉再移除父项。
+
+    PySide6 6.12 下直接销毁“无限线 + InfLineLabel 子标签”会让父子项的
+    Python/Qt 析构顺序错乱，触发原生崩溃（ucrtbase 0xc0000409 BEX64 或
+    pyside6.abi3.dll 0xc0000005）。refresh_positions 每 500ms 重建一次
+    持仓线，所以这里必须先把子标签从父项和场景中摘掉。
+    """
+    try:
+        for child in list(item.childItems()):
+            try:
+                child.setParentItem(None)
+                sc = child.scene()
+                if sc is not None:
+                    sc.removeItem(child)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:
+        plot.removeItem(item)
+    except Exception:
+        pass
+
+
 class SLTPButton(pg.InfLineLabel):
     """SL/TP 控制标签：拖动设置/调整，点击取消。"""
 
@@ -2915,7 +2940,7 @@ class ChartWindow(QMdiSubWindow):
         if getattr(self.plot.scene(), "dragItem", None) is not None:
             return   # 正在拖动标签（SL/TP/挂单）：不重建，避免销毁被拖动的项导致崩溃
         for line in self.entry_lines:
-            self.plot.removeItem(line)
+            _remove_plot_item(self.plot, line)
         self.entry_lines.clear()
         for tag, _val in getattr(self, "_axis_tags", ()):
             try:
@@ -3193,7 +3218,7 @@ class ChartWindow(QMdiSubWindow):
 
     def refresh_alerts(self):
         for line in self.alert_lines:
-            self.plot.removeItem(line)
+            _remove_plot_item(self.plot, line)
         self.alert_lines.clear()
         if self.get_alerts is None:
             return
@@ -3948,7 +3973,7 @@ class ReplayChartWindow(QMdiSubWindow):
         if getattr(self.plot.scene(), "dragItem", None) is not None:
             return   # 拖动标签中：不重建
         for l in self.pos_lines:
-            self.plot.removeItem(l)
+            _remove_plot_item(self.plot, l)
         self.pos_lines.clear()
         for tag, _val in getattr(self, "_axis_tags", ()):
             try:
