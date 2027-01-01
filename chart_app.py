@@ -4126,18 +4126,19 @@ class ReplayChartWindow(QMdiSubWindow):
         if eng.n == 0:
             return
         idx = eng.idx
-        current_x = (int(eng.times_msc[idx]) - SERVER_OFFSET_MS) / 1000.0
+        tick_x = (int(eng.times_msc[idx]) - SERVER_OFFSET_MS) / 1000.0
+        cursor_x = tick_x
         if view_time_ms is not None:
-            # 遮罩/光标按回放目标时间连续移动（30fps），不用等下一个 tick 才“跳一下”；
-            # 只影响显示位置，行情/成交/持仓一律仍是 eng.idx 已播出的 tick，不泄露未来。
+            # 只有光标（时间指示）按回放目标时间连续移动；
+            # 遮罩必须停在最后一个已播出的 tick —— 否则会提前露出“最后一个 tick → 下一个 tick”的连线，泄露未来价格。
             try:
                 vt = min(max(int(view_time_ms), int(eng.times_msc[idx])), int(eng.times_msc[-1]))
-                current_x = (vt - SERVER_OFFSET_MS) / 1000.0
+                cursor_x = (vt - SERVER_OFFSET_MS) / 1000.0
             except Exception:
                 pass
-        # 遮罩覆盖 [当前时刻, 结束]，随回放逐步揭开（曲线本身不再重画）
-        self.mask.setRegion([current_x, float(self.full_x[-1])])
-        self.cursor.setPos(current_x)
+        # 遮罩覆盖 [最后一个已播出的 tick, 结束]，随 tick 到来才揭开下一段连线（曲线本身不再重画）
+        self.mask.setRegion([tick_x, float(self.full_x[-1])])
+        self.cursor.setPos(cursor_x)
         mid = eng.current_mid()
         bid = float(eng.bids[idx])
         ask = float(eng.asks[idx])
