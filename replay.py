@@ -23,7 +23,7 @@ class PaperPosition:
 
 
 class PaperOrder:
-    def __init__(self, ticket, symbol, is_buy, volume, price, sl=0.0, tp=0.0):
+    def __init__(self, ticket, symbol, is_buy, volume, price, sl=0.0, tp=0.0, is_stop=False):
         self.ticket = ticket
         self.symbol = symbol
         self.is_buy = is_buy
@@ -31,6 +31,7 @@ class PaperOrder:
         self.price = price
         self.sl = sl
         self.tp = tp
+        self.is_stop = bool(is_stop)   # False=限价单(buy/sell limit)，True=止损单(buy/sell stop)
 
 
 class PaperAccount:
@@ -97,24 +98,24 @@ class PaperAccount:
         return total
 
     # ---------- 挂单 ----------
-    def _pending(self, symbol, is_buy, volume, price, sl, tp):
+    def _pending(self, symbol, is_buy, volume, price, sl, tp, is_stop=False):
         t = self._ticket
         self._ticket += 1
-        o = PaperOrder(t, symbol, is_buy, volume, price, sl, tp)
+        o = PaperOrder(t, symbol, is_buy, volume, price, sl, tp, is_stop)
         self.orders.append(o)
         return o
 
     def buy_limit(self, symbol, volume, price, sl=0.0, tp=0.0):
-        return self._pending(symbol, True, volume, price, sl, tp)
+        return self._pending(symbol, True, volume, price, sl, tp, False)
 
     def sell_limit(self, symbol, volume, price, sl=0.0, tp=0.0):
-        return self._pending(symbol, False, volume, price, sl, tp)
+        return self._pending(symbol, False, volume, price, sl, tp, False)
 
     def buy_stop(self, symbol, volume, price, sl=0.0, tp=0.0):
-        return self._pending(symbol, True, volume, price, sl, tp)
+        return self._pending(symbol, True, volume, price, sl, tp, True)
 
     def sell_stop(self, symbol, volume, price, sl=0.0, tp=0.0):
-        return self._pending(symbol, False, volume, price, sl, tp)
+        return self._pending(symbol, False, volume, price, sl, tp, True)
 
     def cancel(self, ticket):
         self.orders = [o for o in self.orders if o.ticket != ticket]
@@ -154,13 +155,14 @@ class PaperAccount:
         for o in list(self.orders):
             if o.symbol != symbol:
                 continue
-            if o.is_buy and mid <= o.price:
+            is_stop = bool(getattr(o, "is_stop", False))
+            if o.is_buy:
+                hit = (mid >= o.price) if is_stop else (mid <= o.price)
+            else:
+                hit = (mid <= o.price) if is_stop else (mid >= o.price)
+            if hit:
                 self.orders.remove(o)
-                pos = self._open(symbol, True, o.volume, mid, o.sl, o.tp, time_ms)
-                events.append(("order_filled", pos))
-            elif (not o.is_buy) and mid >= o.price:
-                self.orders.remove(o)
-                pos = self._open(symbol, False, o.volume, mid, o.sl, o.tp, time_ms)
+                pos = self._open(symbol, o.is_buy, o.volume, mid, o.sl, o.tp, time_ms)
                 events.append(("order_filled", pos))
         for p in list(self.positions):
             if p.symbol != symbol:

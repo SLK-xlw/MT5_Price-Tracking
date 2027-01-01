@@ -4123,8 +4123,12 @@ class ReplayChartWindow(QMdiSubWindow):
         for o in self.engine.account.orders:
             if o.ticket != ticket:
                 continue
-            # 方向校验：买限价须在现价下方，卖限价须在现价上方
-            invalid = (o.is_buy and price >= mid) or ((not o.is_buy) and price <= mid)
+            # 方向校验：限价单须在现价同侧挂；止损单须在现价另一侧（买止损高于现价、卖止损低于现价）
+            is_stop = bool(getattr(o, "is_stop", False))
+            if o.is_buy:
+                invalid = (price <= mid) if is_stop else (price >= mid)
+            else:
+                invalid = (price >= mid) if is_stop else (price <= mid)
             if not invalid:
                 self.engine.add_action({"type": "modify_order", "ticket": ticket, "price": price})
                 ok = True
@@ -4349,7 +4353,8 @@ class ReplayChartWindow(QMdiSubWindow):
             self.plot.addItem(line, ignoreBounds=True)
             self.pos_lines.append(line)
             # 挂单拖拽按钮：拖动改挂单价格，松手生效
-            SLTPButton(line, prefix=f"× {'买限价' if o.is_buy else '卖限价'} {o.volume}",
+            order_type = ("买" if o.is_buy else "卖") + ("止损" if getattr(o, "is_stop", False) else "限价")
+            SLTPButton(line, prefix=f"× {order_type} {o.volume}",
                        move_line=True,
                        on_finish=lambda price, oo=o: self._modify_order(oo.ticket, price),
                        on_cancel=lambda oo=o: self._cancel_order(oo.ticket),
@@ -6059,7 +6064,8 @@ class MainWindow(QMainWindow):
                          f"{p.sl}" if p.sl else "-", f"{p.tp}" if p.tp else "-"]
                 pos_rows.append((cells, p.ticket, p.is_long))
             for o in acc.orders:
-                cells = [f"{o.symbol}_模拟", "买" if o.is_buy else "卖", f"{o.volume}",
+                otype = ("买" if o.is_buy else "卖") + ("止损" if getattr(o, "is_stop", False) else "限价")
+                cells = [f"{o.symbol}_模拟", otype, f"{o.volume}",
                          f"{o.price}", "-", "-",
                          f"{o.sl}" if o.sl else "-", f"{o.tp}" if o.tp else "-"]
                 order_rows.append((cells, o.ticket, o.is_buy))
