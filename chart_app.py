@@ -467,6 +467,10 @@ SHORTCUT_DEFS = [
     ("short", "做空", "S"),
     ("close_long", "全部多平（当前品种）", "A"),
     ("close_short", "全部空平（当前品种）", "D"),
+    ("pending_buy", "按鼠标价挂多单（上方=买入止损 / 下方=买入限价）", "Alt+W"),
+    ("pending_sell", "按鼠标价挂空单（下方=卖出止损 / 上方=卖出限价）", "Alt+S"),
+    ("cancel_buy_orders", "撤销全部多单挂单（当前品种）", "Alt+A"),
+    ("cancel_sell_orders", "撤销全部空单挂单（当前品种）", "Alt+D"),
     ("vol_double", "手数 ×2", "Q"),
     ("vol_half", "手数 ÷2", "E"),
     ("play_pause", "回放 播放/暂停", "P"),
@@ -3322,6 +3326,43 @@ class ChartWindow(QMdiSubWindow):
 
         self._run_trade_async(work, done)
 
+    def _cancel_pending_orders(self, is_buy):
+        """撤销当前品种的全部多单/空单挂单（买=限价/止损买单，卖=限价/止损卖单）。"""
+        def work():
+            try:
+                orders = list(self.trader.orders() or [])
+            except Exception:
+                return None
+            results = []
+            for o in orders:
+                try:
+                    if (o.type % 2 == 0) != bool(is_buy):
+                        continue
+                except Exception:
+                    continue
+                try:
+                    results.append(self.trader.cancel(o.ticket))
+                except Exception:
+                    pass
+            return results
+
+        def done(results, err):
+            side = "多" if is_buy else "空"
+            if err is not None:
+                self._msg(f"撤销全部{side}单挂单 ✗ {err}")
+                return
+            if results is None:
+                self._msg(f"撤销全部{side}单挂单 ✗ 读取挂单失败")
+                return
+            if not results:
+                self._msg(f"当前品种没有{side}单挂单")
+                return
+            ok = sum(1 for r in results if getattr(r, "ok", False))
+            self._msg(f"撤销全部{side}单挂单：{ok}/{len(results)} {'✓' if ok == len(results) else '✗'}")
+            self.refresh_positions()
+
+        self._run_trade_async(work, done)
+
     def refresh_deals(self):
         try:
             pairs = self.manager.today_deals(self.symbol) or []
@@ -4098,6 +4139,25 @@ class ReplayChartWindow(QMdiSubWindow):
         self.engine.add_action({"type": "cancel_order", "ticket": ticket})
         self._marker_signature = None
         QTimer.singleShot(0, self.refresh)
+
+    def _cancel_pending_orders(self, is_buy):
+        """撤销当前模拟账户全部多单/空单挂单（记入操作历史，可回滚）。"""
+        try:
+            targets = [o.ticket for o in list(self.engine.account.orders)
+                       if bool(o.is_buy) == bool(is_buy)]
+            for tk in targets:
+                self.engine.add_action({"type": "cancel_order", "ticket": tk})
+            if targets:
+                self._marker_signature = None
+                QTimer.singleShot(0, self.refresh)
+            mw = getattr(self, "_mainwin", None)
+            if mw is not None:
+                side = "多" if is_buy else "空"
+                msg = (f"撤销全部{side}单挂单：{len(targets)} 笔" if targets
+                       else f"当前品种没有{side}单挂单")
+                mw.statusBar().showMessage(msg, 3000)
+        except Exception:
+            pass
 
     def _submit_pending_order(self, price, is_buy, is_stop):
         """回放右键挂单：限价/止损、买/卖（在行情里同样记录成可回滚的模拟操作）。"""
@@ -5167,6 +5227,10 @@ class MainWindow(QMainWindow):
             "short": self._on_short,
             "close_long": self._on_close_long,
             "close_short": self._on_close_short,
+            "pending_buy": self._on_pending_buy,
+            "pending_sell": self._on_pending_sell,
+            "cancel_buy_orders": self._on_cancel_buy_orders,
+            "cancel_sell_orders": self._on_cancel_sell_orders,
             "vol_double": self._on_volume_double,
             "vol_half": self._on_volume_half,
             "play_pause": self._on_play_pause,
@@ -5296,6 +5360,113 @@ class MainWindow(QMainWindow):
         if isinstance(sw, ChartWindow):
             return sw
         return self.last_chart
+
+    # ---------- 挂单快捷键（Alt+W/S 用鼠标价格；Alt+A/D 撤当前方向全部挂单） ----------
+    def _chart_under_cursor(self):
+        """鼠标下的图表（主图或回放图）；不在图表上返回 None。"""
+        try:
+            gpos = QCursor.pos()
+            w = QApplication.widgetAt(gpos)
+            while w is not None:
+                if isinstance(w, (ChartWindow, ReplayChartWindow)) and w.isVisible():
+                    return w
+                w = w.parentWidget()
+            cands = list(self.charts.values())
+            if self.replay_chart is not None:
+                cands.append(self.replay_chart)
+            for c in reversed(cands):
+                try:
+                    if c is not None and c.isVisible() and c.rect().contains(c.mapFromGlobal(gpos)):
+                        return c
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return None
+
+    def _chart_mouse_price(self, chart):
+        """鼠标在图表『价格区域』时的价格；不在绘图区返回 None。"""
+        try:
+            gpos = QCursor.pos()
+            vp = chart.plot.viewport()
+            lp = vp.mapFromGlobal(gpos)
+            if not vp.rect().contains(lp):
+                return None
+            scene_pos = chart.plot.mapToScene(lp)
+            return float(chart.vb.mapSceneToView(scene_pos).y())
+        except Exception:
+            return None
+
+    def _chart_current_price(self, chart):
+        try:
+            if isinstance(chart, ReplayChartWindow):
+                return float(chart.engine.current_mid())
+            tk = chart.manager.current_tick(chart.symbol)
+            if tk is not None:
+                return (float(tk.bid) + float(tk.ask)) / 2.0
+        except Exception:
+            pass
+        return None
+
+    def _on_pending_shortcut(self, is_buy):
+        """Alt+W / Alt+S：按鼠标所在图表、鼠标价格挂多/空单。"""
+        if self._text_input_focused():
+            return
+        chart = self._chart_under_cursor()
+        if self.simulation_mode:
+            # 回放模式绝不向真实账户发单：只允许在回放图表上用鼠标价挂模拟单
+            if not isinstance(chart, ReplayChartWindow):
+                self.statusBar().showMessage("挂单：回放模式下请把鼠标放在回放图表的价格区域", 3000)
+                return
+        elif not isinstance(chart, ChartWindow):
+            self.statusBar().showMessage("挂单：请把鼠标放在图表的价格区域", 3000)
+            return
+        price = self._chart_mouse_price(chart)
+        if price is None:
+            self.statusBar().showMessage("挂单：鼠标需在图表价格区域内", 3000)
+            return
+        cur = self._chart_current_price(chart)
+        if cur is None:
+            cur = price
+        is_stop = (price > cur) if is_buy else (price < cur)
+        side = "买入" if is_buy else "卖出"
+        kind = "止损" if is_stop else "限价"
+        try:
+            chart._submit_pending_order(price, is_buy=is_buy, is_stop=is_stop)
+            self.statusBar().showMessage(f"挂单 {side}{kind} @ {price:.2f}", 3000)
+        except Exception as e:
+            self.statusBar().showMessage(f"挂单失败：{e}", 3000)
+
+    def _on_pending_buy(self):
+        self._on_pending_shortcut(True)
+
+    def _on_pending_sell(self):
+        self._on_pending_shortcut(False)
+
+    def _cancel_pending_orders_shortcut(self, is_buy):
+        """Alt+A / Alt+D：撤销全部多/空单挂单（回放模式撤模拟单；否则撤当前图表品种）。"""
+        if self._text_input_focused():
+            return
+        chart = None
+        if self.simulation_mode and self.replay_chart is not None:
+            chart = self.replay_chart
+        else:
+            chart = self._chart_under_cursor()
+            if not isinstance(chart, ChartWindow):
+                chart = self._active_chart()
+        if chart is None:
+            self.statusBar().showMessage("撤挂单：没有可用图表", 3000)
+            return
+        try:
+            chart._cancel_pending_orders(bool(is_buy))
+        except Exception as e:
+            self.statusBar().showMessage(f"撤挂单失败：{e}", 3000)
+
+    def _on_cancel_buy_orders(self):
+        self._cancel_pending_orders_shortcut(True)
+
+    def _on_cancel_sell_orders(self):
+        self._cancel_pending_orders_shortcut(False)
 
     # ---------- 默认止损/止盈（点） ----------
     def _sltp_for(self, symbol):
