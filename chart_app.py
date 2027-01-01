@@ -3413,6 +3413,31 @@ class ChartWindow(QMdiSubWindow):
             self._alerts_sig = None
             pass
 
+    def _submit_pending_order(self, price, is_buy, is_stop):
+        """右键挂单：限价/止损、买/卖由调用方按点击价相对现价决定。"""
+        vol = self._volume()
+        sl, tp = self._default_sltp_prices(bool(is_buy), ref_price=price)
+        if is_stop:
+            fn = self.trader.buy_stop if is_buy else self.trader.sell_stop
+            comment = "ctx_buy_stop" if is_buy else "ctx_sell_stop"
+            label = f"{'买入止损' if is_buy else '卖出止损'} @ {price:.2f}"
+        else:
+            fn = self.trader.buy_limit if is_buy else self.trader.sell_limit
+            comment = "ctx_buy_limit" if is_buy else "ctx_sell_limit"
+            label = f"{'买入限价' if is_buy else '卖出限价'} @ {price:.2f}"
+
+        def work():
+            return fn(vol, price, sl=sl, tp=tp, comment=comment)
+
+        def done(r, err, _label=label):
+            if err is not None:
+                self._msg(f"{_label} ✗ {err}")
+                return
+            self._msg(f"{_label} {'✓' if r.ok else '✗'} {r.retcode_text}")
+            self.refresh_positions()
+
+        self._run_trade_async(work, done)
+
     def _show_context_menu(self, pos):
         if getattr(self.vb, "_suppress_context", False):
             self.vb._suppress_context = False   # 矩形菜单已弹出，跳过挂单菜单
@@ -3423,32 +3448,18 @@ class ChartWindow(QMdiSubWindow):
         tk = self.manager.current_tick(self.symbol)
         current = (float(tk.bid) + float(tk.ask)) / 2.0 if tk else price
         above = price > current
-        direction = "做空" if above else "做多"
         menu = QMenu(self.plot)
-        act_order = menu.addAction(f"挂单 {direction} @ {price:.2f}")
+        # 两个方向都给：相对方向是限价单（上方=卖出限价 / 下方=买入限价），
+        # 另一方向是止损单（上方=买入止损 / 下方=卖出止损）。
+        act_limit = menu.addAction(f"挂单 {'卖出限价' if above else '买入限价'} @ {price:.2f}")
+        act_stop = menu.addAction(f"挂单 {'买入止损' if above else '卖出止损'} @ {price:.2f}")
+        menu.addSeparator()
         act_alert = menu.addAction(f"预警 {'上方' if above else '下方'} @ {price:.2f}")
         chosen = menu.exec(self.plot.viewport().mapToGlobal(pos))
-        if chosen == act_order:
-            vol = self._volume()
-            if above:
-                sl, tp = self._default_sltp_prices(False, ref_price=price)
-                def work():
-                    return self.trader.sell_limit(vol, price, sl=sl, tp=tp, comment="ctx_sell_limit")
-                label = f"卖出限价 @ {price:.2f}"
-            else:
-                sl, tp = self._default_sltp_prices(True, ref_price=price)
-                def work():
-                    return self.trader.buy_limit(vol, price, sl=sl, tp=tp, comment="ctx_buy_limit")
-                label = f"买入限价 @ {price:.2f}"
-
-            def done(r, err, _label=label):
-                if err is not None:
-                    self._msg(f"{_label} ✗ {err}")
-                    return
-                self._msg(f"{_label} {'✓' if r.ok else '✗'} {r.retcode_text}")
-                self.refresh_positions()
-
-            self._run_trade_async(work, done)
+        if chosen == act_limit:
+            self._submit_pending_order(price, is_buy=not above, is_stop=False)
+        elif chosen == act_stop:
+            self._submit_pending_order(price, is_buy=above, is_stop=True)
         elif chosen == act_alert:
             if self.add_alert:
                 self.add_alert(self.symbol, price, above)
@@ -4088,6 +4099,21 @@ class ReplayChartWindow(QMdiSubWindow):
         self._marker_signature = None
         QTimer.singleShot(0, self.refresh)
 
+    def _submit_pending_order(self, price, is_buy, is_stop):
+        """回放右键挂单：限价/止损、买/卖（在行情里同样记录成可回滚的模拟操作）。"""
+        try:
+            vol = self.volume_spin.value()
+            sl, tp = self._default_sltp_prices(bool(is_buy), price)
+            if is_stop:
+                kind = "buy_stop" if is_buy else "sell_stop"
+            else:
+                kind = "buy_limit" if is_buy else "sell_limit"
+            self.engine.add_action({"type": kind, "volume": vol, "price": price, "sl": sl, "tp": tp})
+            self._marker_signature = None
+            QTimer.singleShot(0, self.refresh)
+        except Exception:
+            pass
+
     def _show_context_menu(self, pos):
         if getattr(self.vb, "_suppress_context", False):
             self.vb._suppress_context = False   # 矩形菜单已弹出，跳过挂单菜单
@@ -4097,20 +4123,15 @@ class ReplayChartWindow(QMdiSubWindow):
         price = float(vb.mapSceneToView(scene_pos).y())
         current = self.engine.current_mid()
         above = price > current
-        direction = "做空" if above else "做多"
         menu = QMenu(self.plot)
-        act_order = menu.addAction(f"挂单 {direction} @ {price:.2f}")
+        # 相对方向=限价单；另一个方向=止损单（这样两个方向都可在任意价位挂单）
+        act_limit = menu.addAction(f"挂单 {'卖出限价' if above else '买入限价'} @ {price:.2f}")
+        act_stop = menu.addAction(f"挂单 {'买入止损' if above else '卖出止损'} @ {price:.2f}")
         chosen = menu.exec(self.plot.viewport().mapToGlobal(pos))
-        if chosen == act_order:
-            vol = self.volume_spin.value()
-            if above:
-                sl, tp = self._default_sltp_prices(False, price)
-                self.engine.add_action({"type": "sell_limit", "volume": vol, "price": price, "sl": sl, "tp": tp})
-            else:
-                sl, tp = self._default_sltp_prices(True, price)
-                self.engine.add_action({"type": "buy_limit", "volume": vol, "price": price, "sl": sl, "tp": tp})
-            self._marker_signature = None
-            QTimer.singleShot(0, self.refresh)
+        if chosen == act_limit:
+            self._submit_pending_order(price, is_buy=not above, is_stop=False)
+        elif chosen == act_stop:
+            self._submit_pending_order(price, is_buy=above, is_stop=True)
 
     def _marker_sig(self, acc):
         sig = []
