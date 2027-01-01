@@ -38,7 +38,8 @@ from mt5bridge import session
 from replay import PaperAccount, ReplayEngine
 
 POLL_MS = 100
-REPLAY_FRAME_MS = 33     # 回放界面刷新约 30fps；引擎推进仍按墙上时钟，帧率不影响倍速/时间进度
+REPLAY_FRAME_MS = 33     # 回放界面刷新约 30fps；引擎按墙上时间逐帧增量推进（不按总耗时追帧）
+REPLAY_MAX_STEP_MS = 66  # 回放单帧最多推进约 2 帧的墙上时间：卡顿时宁可稍慢，也不“追帧”瞬间跳到后面的时间段
 STATUS_MS = 3000
 SERVER_OFFSET_MS = 2 * 3600 * 1000   # 服务器时区偏移（UTC+2）：time_msc 比真实 UTC 快 2 小时
 DEFAULT_VOLUME = 0.01                 # 执行手数
@@ -6429,17 +6430,29 @@ class MainWindow(QMainWindow):
 
     def _reset_replay_anchor(self):
         self._replay_anchor_real = time.monotonic()
-        self._replay_anchor_time = self.replay_engine.current_time_ms()
+        self._replay_anchor_time = float(self.replay_engine.current_time_ms())
 
     def _replay_tick(self):
         eng = self.replay_engine
         if eng is None or not self.replay_playing:
             return
         now = time.monotonic()
-        elapsed_ms = int((now - self._replay_anchor_real) * 1000)
-        speed = self.replay_speed.currentData()
-        target = self._replay_anchor_time + elapsed_ms * speed
-        eng.advance_time(target, max_steps=200000)
+        # 逐帧增量推进（不是“锚点 + 总经过时间”），并限制单帧最多补 66ms 墙钟：
+        # 某一帧被拖慢时只前进一小步，绝不把积压的几秒一次性跳过去（原来会出现“直接跳到那个时间段”）。
+        last = getattr(self, "_replay_anchor_real", now)
+        dt_ms = (now - last) * 1000.0
+        self._replay_anchor_real = now
+        if dt_ms < 0.0:
+            dt_ms = 0.0
+        elif dt_ms > REPLAY_MAX_STEP_MS:
+            dt_ms = float(REPLAY_MAX_STEP_MS)
+        speed = self.replay_speed.currentData() or 1
+        target = int(getattr(self, "_replay_anchor_time", float(eng.current_time_ms())) + dt_ms * speed)
+        self._replay_anchor_time = float(target)
+        hit_limit = eng.advance_time(target, max_steps=200000)
+        if hit_limit:
+            # 极端高倍速/爆发 tick 时单帧到了 max_steps：丢弃积压而不是下一帧跳过去
+            self._replay_anchor_time = float(eng.current_time_ms())
         self.replay_slider.blockSignals(True)
         self.replay_slider.setValue(int(eng.idx / max(eng.n - 1, 1) * 1000))
         self.replay_slider.blockSignals(False)
