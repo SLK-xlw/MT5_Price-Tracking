@@ -120,11 +120,15 @@ class PaperAccount:
     def cancel(self, ticket):
         self.orders = [o for o in self.orders if o.ticket != ticket]
 
-    def modify_order(self, ticket, price):
-        """修改挂单价格（模拟）。"""
+    def modify_order(self, ticket, price, sl=None, tp=None):
+        """修改挂单价格（模拟）；传了 sl/tp 就一并更新（None=保留原值）。"""
         for o in self.orders:
             if o.ticket == ticket:
                 o.price = price
+                if sl is not None:
+                    o.sl = sl
+                if tp is not None:
+                    o.tp = tp
                 return True
         return False
 
@@ -272,7 +276,7 @@ class ReplayEngine:
         elif t == "set_sl_tp":
             acc.set_sl_tp(action["ticket"], sl, tp)
         elif t == "modify_order":
-            acc.modify_order(action["ticket"], action["price"])
+            acc.modify_order(action["ticket"], action["price"], sl=action.get("sl"), tp=action.get("tp"))
         elif t == "cancel_order":
             acc.cancel(action["ticket"])
 

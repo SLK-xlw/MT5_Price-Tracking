@@ -3299,13 +3299,38 @@ class ChartWindow(QMdiSubWindow):
         self._run_trade_async(work, done)
 
     def _modify_order(self, ticket, price):
-        """拖动挂单按钮松手：修改挂单价格。"""
+        """拖动挂单按钮松手：修改挂单价格；SL/TP 保持相对挂单价的偏移一起平移。"""
         def work():
-            return self.trader.modify_pending(ticket, price)
+            orders = self.trader.orders() or []
+            o = next((x for x in orders if x.ticket == ticket), None)
+            if o is None:
+                return None
+            delta = float(price) - float(o.price_open)
+            sl = float(getattr(o, "sl", 0.0) or 0.0)
+            tp = float(getattr(o, "tp", 0.0) or 0.0)
+            digits = None
+            try:
+                si = self.manager.symbol_info(self.symbol)
+                if si is not None:
+                    digits = int(si.digits)
+            except Exception:
+                digits = None
+            if sl > 0:
+                sl = sl + delta
+                if digits is not None:
+                    sl = round(sl, digits)
+            if tp > 0:
+                tp = tp + delta
+                if digits is not None:
+                    tp = round(tp, digits)
+            return self.trader.modify_pending(ticket, price, sl=sl, tp=tp)
 
         def done(r, err):
             if err is not None:
                 self._msg(f"改挂单 ✗ {err}")
+                return
+            if r is None:
+                self._msg("改挂单 ✗ 挂单不存在或已被执行/撤销")
                 return
             self._msg(f"改挂单 {'✓' if r.ok else '✗'} {r.retcode_text}")
             QTimer.singleShot(0, self.refresh_positions)
@@ -4135,7 +4160,16 @@ class ReplayChartWindow(QMdiSubWindow):
             else:
                 invalid = (price >= mid) if is_stop else (price <= mid)
             if not invalid:
-                self.engine.add_action({"type": "modify_order", "ticket": ticket, "price": price})
+                # 挂单的 SL/TP 跟着挂单价一起平移（保持原有相对距离）
+                delta = float(price) - float(o.price)
+                sl = float(getattr(o, "sl", 0.0) or 0.0)
+                tp = float(getattr(o, "tp", 0.0) or 0.0)
+                if sl > 0:
+                    sl = sl + delta
+                if tp > 0:
+                    tp = tp + delta
+                self.engine.add_action({"type": "modify_order", "ticket": ticket, "price": price,
+                                        "sl": sl, "tp": tp})
                 ok = True
             break
         self._marker_signature = None
