@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QListWidget, QPushButton, QMdiArea, QMdiSubWindow, QDockWidget, QToolBar,
     QSizePolicy, QMenu, QMenuBar, QTableWidget, QTableWidgetItem, QHeaderView,
     QDoubleSpinBox, QTabWidget, QSpinBox, QComboBox, QSlider, QStyleOptionSlider, QStyle, QCheckBox, QDateEdit,
-    QGraphicsRectItem, QGraphicsItem, QTabBar, QMessageBox, QColorDialog,
+    QGraphicsRectItem, QGraphicsItem, QGraphicsView, QTabBar, QMessageBox, QColorDialog,
     QDialog, QFormLayout, QDialogButtonBox, QKeySequenceEdit, QFrame, QAbstractItemView,
 )
 import pyqtgraph as pg
@@ -909,10 +909,10 @@ class DensityBox(pg.GraphicsObject):
     def set_counts(self, counts, x1=None):
         """新 tick 进来后更新计数（不重建这个 item）；传 x1 则右边也跟着延伸。"""
         if x1 is not None and float(x1) > self._x1:
+            self.prepareGeometryChange()   # 必须先通知（此时 boundingRect 还是旧的），再改 _bounds
             self._x1 = float(x1)
             self._bounds = QRectF(self._x0, self._y0,
                                   max(self._x1 - self._x0, 1e-9), max(self._y1 - self._y0, 1e-9))
-            self.prepareGeometryChange()
         self._counts = np.asarray(counts, dtype=np.float64)
         self._refresh_tooltip()
         self.update()
@@ -1573,12 +1573,13 @@ class CandleItem(pg.GraphicsObject):
         self.setZValue(-1)
 
     def clear(self):
+        self.prepareGeometryChange()
         self._t = None
         self._bounds = QRectF()
-        self.prepareGeometryChange()
         self.update()
 
     def set_data(self, t, o, h, l, c, bar_sec=60.0):
+        self.prepareGeometryChange()   # 先通知旧包围盒，再改 _bounds（否则旧位置不重绘 → 残影）
         self._bar_sec = float(bar_sec)
         self._t = np.asarray(t, dtype=np.float64)
         self._o = np.asarray(o, dtype=np.float64)
@@ -1594,7 +1595,6 @@ class CandleItem(pg.GraphicsObject):
             self._bounds = QRectF(x0, y0, max(x1 - x0, 1.0), max(y1 - y0, 1e-9))
         else:
             self._bounds = QRectF()
-        self.prepareGeometryChange()
         self.update()
 
     def boundingRect(self):
@@ -1651,6 +1651,97 @@ class CandleItem(pg.GraphicsObject):
                 p.drawLine(QPointF(x - bw / 2.0, c), QPointF(x + bw / 2.0, c))
 
 
+class DealMarkersItem(pg.GraphicsObject):
+    """已平仓成交标记：入场/出场连线 + 小三角箭头（全部成交一个自绘项，避免几百个场景项反复增删）。"""
+
+    def __init__(self):
+        super().__init__()
+        self._x0 = None
+        self._x1 = None
+        self._y0 = None
+        self._y1 = None
+        self._long = None
+        self._bounds = QRectF()
+        self.setZValue(0.45)     # 价格路径(0)之上、活跃度柱(0.5)/遮罩(1)之下
+
+    def set_data(self, x0, x1, y0, y1, is_long):
+        self.prepareGeometryChange()
+        self._x0 = np.asarray(x0, dtype=np.float64)
+        self._x1 = np.asarray(x1, dtype=np.float64)
+        self._y0 = np.asarray(y0, dtype=np.float64)
+        self._y1 = np.asarray(y1, dtype=np.float64)
+        self._long = np.asarray(is_long, dtype=bool)
+        n = len(self._x0)
+        if n == 0:
+            self._bounds = QRectF()
+            self._x0 = self._x1 = self._y0 = self._y1 = self._long = None
+        else:
+            xs = np.concatenate([self._x0, self._x1])
+            ys = np.concatenate([self._y0, self._y1])
+            xmin = float(np.min(xs))
+            xmax = float(np.max(xs))
+            ymin = float(np.min(ys))
+            ymax = float(np.max(ys))
+            # 留足给三角箭头的边距（按屏幕像素画，约 3.5px）；item 是 ignoreBounds 的，不会影响自动范围
+            px = max((xmax - xmin) * 0.1, 86400.0)
+            py = max((ymax - ymin) * 0.1, abs(ymax) * 0.01, 1e-6)
+            self._bounds = QRectF(xmin - px, ymin - py, (xmax - xmin) + 2 * px, (ymax - ymin) + 2 * py)
+        self.update()
+
+    def boundingRect(self):
+        return self._bounds
+
+    def paint(self, p, *args):
+        if self._x0 is None or len(self._x0) == 0:
+            return
+        try:
+            vb = self.getViewBox()
+            if vb is None:
+                return
+            sx, sy = vb.viewPixelSize()
+            px = abs(float(sx))
+            py = abs(float(sy))
+            if px <= 0 or py <= 0:
+                return
+        except Exception:
+            return
+        p.setRenderHint(QPainter.Antialiasing, False)
+        # 入场→出场虚线（多单亮绿 / 空单红）
+        for want_long, color in ((True, "#00ff00"), (False, "#ff0000")):
+            m = self._long == want_long
+            if not m.any():
+                continue
+            path = QPainterPath()
+            for i in np.flatnonzero(m):
+                path.moveTo(float(self._x0[i]), float(self._y0[i]))
+                path.lineTo(float(self._x1[i]), float(self._y1[i]))
+            pen = QPen(QColor(color))
+            pen.setWidth(1)
+            pen.setCosmetic(True)
+            pen.setStyle(Qt.DashLine)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+        # 三角箭头（固定屏幕像素大小）：入场 多=▲/空=▼；出场 多=▼/空=▲
+        sz = 3.5
+        for i in range(len(self._x0)):
+            is_long = bool(self._long[i])
+            draws = (
+                (float(self._x0[i]), float(self._y0[i]), is_long, "#00ff00" if is_long else "#ff0000"),
+                (float(self._x1[i]), float(self._y1[i]), not is_long, "#90ee90" if is_long else "#ff0000"),
+            )
+            for x, y, up, color in draws:
+                dx = px * sz
+                dy = py * sz
+                if up:
+                    poly = QPolygonF([QPointF(x, y - dy), QPointF(x - dx, y + dy), QPointF(x + dx, y + dy)])
+                else:
+                    poly = QPolygonF([QPointF(x, y + dy), QPointF(x - dx, y - dy), QPointF(x + dx, y - dy)])
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(QColor(color)))
+                p.drawPolygon(poly)
+
+
 class CalendarMarkItem(pg.GraphicsObject):
     """专属关键财经消息的提醒：垂直红色虚线（只在视野内绘制）。"""
 
@@ -1661,6 +1752,7 @@ class CalendarMarkItem(pg.GraphicsObject):
         self.setZValue(1.8)
 
     def set_data(self, xs):
+        self.prepareGeometryChange()
         self._xs = np.asarray(xs, dtype=np.float64)
         if len(self._xs):
             x0 = float(self._xs[0]) - 1.0
@@ -1668,7 +1760,6 @@ class CalendarMarkItem(pg.GraphicsObject):
             self._bounds = QRectF(x0, -1e6, max(x1 - x0, 1.0), 2e6)
         else:
             self._bounds = QRectF()
-        self.prepareGeometryChange()
         self.update()
 
     def clear(self):
@@ -1799,6 +1890,11 @@ class ChartWindow(QMdiSubWindow):
         self.plot.getPlotItem().showAxis("right")
         self.plot.getPlotItem().hideAxis("left")
         self.plot.getPlotItem().showButtons()
+        try:
+            # 整视口重绘：避免局部刷新模式下自定义图形项/标签偶尔留下残影（图内性能已按视野缓存）
+            self.plot.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+        except Exception:
+            pass
 
         self.curve = self.plot.plot([], [], pen=pg.mkPen("#4da6ff", width=1))
         self.curve.setDownsampling(auto=True, method="peak")
@@ -1945,9 +2041,11 @@ class ChartWindow(QMdiSubWindow):
         si = self.manager.symbol_info(symbol)
         self.contract_size = si.trade_contract_size if si else 1.0
         self.entry_lines = []
+        self._pos_sig = None      # 持仓/挂单结构签名（没变就只改浮盈文字，不重建线/标签）
+        self._pos_refs = []       # 每个持仓对应 {ticket, entry_line, entry_label, sl_label, tp_label}
         self._axis_tags = []   # 右侧价格轴上的保本价彩色标签
         self.arrow_items = []
-        self.deal_items = []
+        self._deal_item = None
         self.separator_lines = []
         self.alert_lines = []
         self._density_bars = None
@@ -2939,6 +3037,28 @@ class ChartWindow(QMdiSubWindow):
         """以 MT5 实际持仓/挂单为准重绘（SL/TP 通过拖动线上标签设置）。"""
         if getattr(self.plot.scene(), "dragItem", None) is not None:
             return   # 正在拖动标签（SL/TP/挂单）：不重建，避免销毁被拖动的项导致崩溃
+        try:
+            positions = self.trader.positions() or []
+            orders = self.trader.orders() or []
+        except Exception:
+            return
+        show_long = self.long_only.isChecked()
+        show_short = self.short_only.isChecked()
+        # 结构签名：只有线/标签需要增删或改价时才重建；浮盈随 tick 变化走轻量更新
+        sig_parts = [("f", bool(show_long), bool(show_short))]
+        for p in positions:
+            sig_parts.append(("p", int(p.ticket), int(p.type), float(p.volume),
+                              float(p.price_open), float(p.sl), float(p.tp)))
+        for o in orders:
+            sig_parts.append(("o", int(o.ticket), int(o.type), float(o.volume_current),
+                              float(o.price_open), float(o.sl), float(o.tp)))
+        sig = tuple(sig_parts)
+        if (sig == getattr(self, "_pos_sig", None)
+                and getattr(self, "_pos_refs", None) is not None
+                and self._fast_update_positions(positions, show_long, show_short)):
+            return
+        self._pos_sig = None
+        self._pos_refs = []
         for line in self.entry_lines:
             _remove_plot_item(self.plot, line)
         self.entry_lines.clear()
@@ -2950,12 +3070,11 @@ class ChartWindow(QMdiSubWindow):
                 pass
         self._axis_tags = []
         self.arrow_items.clear()
-        show_long = self.long_only.isChecked()
-        show_short = self.short_only.isChecked()
         try:
             pos_i = 0
+            refs = []
             dir_entries = {True: [], False: []}   # 同方向持仓的 (开仓价, 手数)，用于算保本价
-            for p in self.trader.positions():
+            for p in positions:
                 is_long = p.type == 0
                 if show_long and not show_short and not is_long:
                     continue   # 只做多：跳过多空
@@ -2965,9 +3084,10 @@ class ChartWindow(QMdiSubWindow):
                 entry = float(p.price_open)
                 dir_entries[is_long].append((entry, float(p.volume)))
                 # SL 线（已设置才画）—— 红色虚线，标签可拖调整/点击取消
+                sl_lbl = None
                 if p.sl > 0:
                     sl = pg.InfiniteLine(angle=0, pos=p.sl, pen=pg.mkPen("#ff5252", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
-                    SLTPButton(sl, prefix="SL", profit_fn=lambda price, pp=p: self._pos_profit(pp, price),
+                    sl_lbl = SLTPButton(sl, prefix="SL", profit_fn=lambda price, pp=p: self._pos_profit(pp, price),
                                volume=p.volume, detail=True, move_line=True, color_by_profit=True,
                                on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "sl", price),
                                on_cancel=lambda pp=p: self._cancel_sltp(pp.ticket, "sl"),
@@ -2976,9 +3096,10 @@ class ChartWindow(QMdiSubWindow):
                     self.plot.addItem(sl)
                     self.entry_lines.append(sl)
                 # TP 线（已设置才画）—— 绿色虚线
+                tp_lbl = None
                 if p.tp > 0:
                     tp = pg.InfiniteLine(angle=0, pos=p.tp, pen=pg.mkPen("#00e676", width=1, style=Qt.DashLine, dash=[6, 4, 2, 4]))
-                    SLTPButton(tp, prefix="TP", profit_fn=lambda price, pp=p: self._pos_profit(pp, price),
+                    tp_lbl = SLTPButton(tp, prefix="TP", profit_fn=lambda price, pp=p: self._pos_profit(pp, price),
                                volume=p.volume, detail=True, move_line=True, color_by_profit=True,
                                on_finish=lambda price, pp=p: self._set_sltp(pp.ticket, "tp", price),
                                on_cancel=lambda pp=p: self._cancel_sltp(pp.ticket, "tp"),
@@ -2999,6 +3120,8 @@ class ChartWindow(QMdiSubWindow):
                                             anchors=[(1, 0.5), (1, 0.5)])
                 self.plot.addItem(line)
                 self.entry_lines.append(line)
+                refs.append({"ticket": int(p.ticket), "entry_line": line,
+                             "entry_label": line.label, "sl_label": sl_lbl, "tp_label": tp_lbl})
                 # 指向箭头：入场价 → 本单的 SL / TP（多单时区分归属，按持仓错开 x）
                 if p.sl > 0 or p.tp > 0:
                     ar = PositionArrowItem(entry, p.sl, p.tp, color,
@@ -3036,7 +3159,7 @@ class ChartWindow(QMdiSubWindow):
                 self.plot.addItem(bline)
                 self.entry_lines.append(bline)
                 self._add_axis_tag(f"{'多' if dlong else '空'}保本 {be:.2f}", bcol, be)
-            for o in self.trader.orders():
+            for o in orders:
                 is_buy = o.type % 2 == 0
                 if show_long and not show_short and not is_buy:
                     continue   # 只做多：跳过多空
@@ -3054,8 +3177,47 @@ class ChartWindow(QMdiSubWindow):
                            on_cancel=lambda oo=o: self._cancel_order(oo.ticket),
                            position=0.95, color=color, fill="#1a1a1a",
                            anchors=[(1, 0.5), (1, 0.5)])
+            self._pos_refs = refs
+            self._pos_sig = sig
         except Exception:
+            self._pos_sig = None
+            self._pos_refs = []
             pass
+
+    def _fast_update_positions(self, positions, show_long, show_short):
+        """结构没变时的轻量更新：只改入场标签的浮盈文字/颜色。
+        （SL/TP 标签显示的是“线在止损/止盈价时的盈亏”，只随线价/手数变化，结构没变时不用动。）"""
+        try:
+            refs = getattr(self, "_pos_refs", None) or []
+            by_ticket = {int(r["ticket"]): r for r in refs}
+            visible = []
+            for p in positions:
+                is_long = p.type == 0
+                if show_long and not show_short and not is_long:
+                    continue
+                if show_short and not show_long and is_long:
+                    continue
+                visible.append(p)
+            if len(visible) != len(refs):
+                return False
+            try:
+                tk = self.manager.current_tick(self.symbol)
+            except Exception:
+                tk = None
+            for p in visible:
+                ref = by_ticket.get(int(p.ticket))
+                if ref is None or ref.get("entry_label") is None:
+                    return False
+                cur = (float(tk.bid) if p.type == 0 else float(tk.ask)) if tk else p.price_open
+                pnl = self._pos_profit(p, cur)
+                lbl_color = "#00e676" if pnl >= 0 else "#ff5252"
+                lbl = ref["entry_label"]
+                lbl.setText(f"× {p.volume} {pnl:+.2f}")
+                lbl.setColor(QColor(lbl_color))
+                lbl.updatePosition()
+            return True
+        except Exception:
+            return False
 
     def _order_label(self, p):
         tk = self.manager.current_tick(self.symbol)
@@ -3159,31 +3321,36 @@ class ChartWindow(QMdiSubWindow):
         self._run_trade_async(work, done)
 
     def refresh_deals(self):
-        for item in self.deal_items:
-            self.plot.removeItem(item)
-        self.deal_items.clear()
         try:
-            for entry, exit_ in self.manager.today_deals(self.symbol):
-                is_long = entry.type == 0
-                line_color = "#00ff00" if is_long else "#ff0000"
-                exit_color = "#90ee90" if is_long else "#ff0000"
-                ex = float(self._ct((entry.time_msc - SERVER_OFFSET_MS) / 1000.0))
-                xx = float(self._ct((exit_.time_msc - SERVER_OFFSET_MS) / 1000.0))
-                e_char = "▲" if is_long else "▼"
-                x_char = "▼" if is_long else "▲"
-                self._add_deal_arrow(ex, entry.price, e_char, line_color)
-                self._add_deal_arrow(xx, exit_.price, x_char, exit_color)
-                line = self.plot.plot([ex, xx], [entry.price, exit_.price],
-                                      pen=pg.mkPen(line_color, width=1, style=Qt.DashLine))
-                self.deal_items.append(line)
+            pairs = self.manager.today_deals(self.symbol) or []
         except Exception:
+            return
+        # 成交列表 + 时间轴压缩映射都没变 → 不重画（原来每 500ms 全删全建，成交多时一次几十 ms）
+        sig = (id(getattr(self, "_tmap_x", None)),
+               tuple((int(e.time_msc), int(getattr(e, "position_id", 0)), int(x.time_msc),
+                      float(e.price), float(x.price), int(e.type)) for e, x in pairs))
+        if sig == getattr(self, "_deals_sig", None):
+            return
+        try:
+            if pairs:
+                et = np.array([int(e.time_msc) for e, _ in pairs], dtype=np.int64)
+                xt = np.array([int(x.time_msc) for _, x in pairs], dtype=np.int64)
+                ep = np.array([float(e.price) for e, _ in pairs], dtype=np.float64)
+                xp = np.array([float(x.price) for _, x in pairs], dtype=np.float64)
+                longs = np.array([e.type == 0 for e, _ in pairs], dtype=bool)
+                ex = np.asarray(self._ct((et - SERVER_OFFSET_MS) / 1000.0), dtype=np.float64)
+                xx = np.asarray(self._ct((xt - SERVER_OFFSET_MS) / 1000.0), dtype=np.float64)
+            else:
+                ex = xx = ep = xp = np.empty(0, dtype=np.float64)
+                longs = np.empty(0, dtype=bool)
+            if self._deal_item is None:
+                self._deal_item = DealMarkersItem()
+                self.plot.addItem(self._deal_item, ignoreBounds=True)
+            self._deal_item.set_data(ex, xx, ep, xp, longs)
+            self._deals_sig = sig
+        except Exception:
+            self._deals_sig = None
             pass
-
-    def _add_deal_arrow(self, x, y, char, color):
-        t = pg.TextItem(char, color=color, anchor=(0.5, 0.5))
-        t.setPos(x, y)
-        self.plot.addItem(t)
-        self.deal_items.append(t)
 
     def refresh_day_separators(self, force=False):
         """每日竖虚线：只画当前视野内的日期；视野 >14 天就不画（避免满屏虚线）。"""
@@ -3217,23 +3384,31 @@ class ChartWindow(QMdiSubWindow):
             d += timedelta(days=1)
 
     def refresh_alerts(self):
+        try:
+            raw = self.get_alerts() if self.get_alerts is not None else []
+            items = [(float(a["price"]), bool(a["above"])) for a in (raw or [])
+                     if a["symbol"] == self.symbol and a["active"]]
+        except Exception:
+            return
+        sig = tuple(items)
+        if sig == getattr(self, "_alerts_sig", None):
+            return
         for line in self.alert_lines:
             _remove_plot_item(self.plot, line)
         self.alert_lines.clear()
-        if self.get_alerts is None:
-            return
         try:
-            for a in self.get_alerts():
-                if a["symbol"] == self.symbol and a["active"]:
-                    direction = "↑" if a["above"] else "↓"
-                    line = pg.InfiniteLine(angle=0, pos=a["price"],
-                                           pen=pg.mkPen("#ff9800", width=2, style=Qt.DashLine),
-                                           label=f"预警{direction} {a['price']:.2f}",
-                                           labelOpts={"position": 0.99, "color": "#ff9800",
-                                                      "fill": "#1a1a1a", "movable": False})
-                    self.plot.addItem(line, ignoreBounds=True)
-                    self.alert_lines.append(line)
+            for price, above in items:
+                direction = "↑" if above else "↓"
+                line = pg.InfiniteLine(angle=0, pos=price,
+                                       pen=pg.mkPen("#ff9800", width=2, style=Qt.DashLine),
+                                       label=f"预警{direction} {price:.2f}",
+                                       labelOpts={"position": 0.99, "color": "#ff9800",
+                                                  "fill": "#1a1a1a", "movable": False})
+                self.plot.addItem(line, ignoreBounds=True)
+                self.alert_lines.append(line)
+            self._alerts_sig = sig
         except Exception:
+            self._alerts_sig = None
             pass
 
     def _show_context_menu(self, pos):
@@ -3347,6 +3522,10 @@ class ReplayChartWindow(QMdiSubWindow):
         self.plot.setLabel("bottom", "时间")
         self.plot.getPlotItem().showAxis("right")
         self.plot.getPlotItem().hideAxis("left")
+        try:
+            self.plot.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+        except Exception:
+            pass
         # 顶部左上角控制条（与正常窗口统一）：手数 + ×2 + /2 + 只做多/只做空
         container = QWidget()
         container_lay = QVBoxLayout(container)
@@ -5710,10 +5889,33 @@ class MainWindow(QMainWindow):
                 order_rows.append((cells, o.ticket, o.type % 2 == 0))
 
         has_info = account_info is not None
+        sig = (
+            bool(self.simulation_mode and self.replay_engine is not None),
+            tuple(("p", ticket, bool(is_long)) for _, ticket, is_long in pos_rows),
+            bool(has_info),
+            tuple(("o", ticket, bool(is_long)) for _, ticket, is_long in order_rows),
+        )
+        expected = len(pos_rows) + len(order_rows) + (1 if has_info else 0)
+        if (sig == getattr(self, "_pos_panel_sig", None)
+                and self.pos_table.rowCount() == expected):
+            try:
+                r = 0
+                for cells, ticket, is_long in pos_rows:
+                    self._update_pos_row(r, cells, is_long)
+                    r += 1
+                if has_info:
+                    self._update_account_info_row(r, account_info)
+                    r += 1
+                for cells, ticket, is_long in order_rows:
+                    self._update_pos_row(r, cells, is_long)
+                    r += 1
+                return   # 持仓/挂单结构没变：原地改文字，不重建表格、不重建 × 按钮
+            except Exception:
+                pass
+        self._pos_panel_sig = None
         self.pos_table.setRowCount(0)   # 先清空，避免残留按钮/跨列
         self.pos_table.clearSpans()
-        self.pos_table.setRowCount(len(pos_rows) + len(order_rows) + (1 if has_info else 0))
-
+        self.pos_table.setRowCount(expected)
         r = 0
         for cells, ticket, is_long in pos_rows:
             self._fill_pos_row(r, cells, ticket, False, is_long)
@@ -5724,6 +5926,7 @@ class MainWindow(QMainWindow):
         for cells, ticket, is_long in order_rows:
             self._fill_pos_row(r, cells, ticket, True, is_long)
             r += 1
+        self._pos_panel_sig = sig
 
     def _fill_pos_row(self, r, cells, ticket, is_order, is_long):
         for c, val in enumerate(cells):
@@ -5746,19 +5949,45 @@ class MainWindow(QMainWindow):
         btn.clicked.connect(lambda checked=False, tk=ticket, od=is_order: self._close_ticket(tk, od))
         self.pos_table.setCellWidget(r, 8, btn)
 
-    def _fill_account_info_row(self, r, acc):
+    def _update_pos_row(self, r, cells, is_long):
+        """结构没变时原地更新一行文字/颜色（保留第 8 列的 × 按钮）。"""
+        for c, val in enumerate(cells):
+            item = self.pos_table.item(r, c)
+            if item is None:
+                raise RuntimeError("position cell missing")
+            if item.text() != str(val):
+                item.setText(str(val))
+            if c == 0:
+                item.setForeground(QColor("#00c853" if is_long else "#ff5252"))
+            elif c == 5:
+                try:
+                    v = float(str(val).replace(",", ""))
+                    item.setForeground(QColor("#00c853" if v >= 0 else "#ff5252"))
+                except (ValueError, AttributeError):
+                    pass
+
+    def _account_info_text(self, acc):
         if hasattr(acc, "margin") and hasattr(acc, "margin_free"):
-            text = (f"余额 {acc.balance:.2f}    预付款 {acc.margin:.2f}    "
+            return (f"余额 {acc.balance:.2f}    预付款 {acc.margin:.2f}    "
                     f"可用付款 {acc.margin_free:.2f}    预付款维持率 {acc.margin_level:.0f}%")
-        else:
-            mid = self.replay_engine.current_mid() if self.replay_engine else 0.0
-            eq = acc.equity(mid)
-            margin = acc.used_margin(mid)
-            free = eq - margin
-            level = (eq / margin * 100.0) if margin > 0 else 0.0
-            text = (f"余额 {acc.balance:.2f}    净值 {eq:.2f}    预付款 {margin:.2f}    "
-                    f"可用付款 {free:.2f}    预付款维持率 {level:.0f}%")
-        item = QTableWidgetItem(text)
+        mid = self.replay_engine.current_mid() if self.replay_engine else 0.0
+        eq = acc.equity(mid)
+        margin = acc.used_margin(mid)
+        free = eq - margin
+        level = (eq / margin * 100.0) if margin > 0 else 0.0
+        return (f"余额 {acc.balance:.2f}    净值 {eq:.2f}    预付款 {margin:.2f}    "
+                f"可用付款 {free:.2f}    预付款维持率 {level:.0f}%")
+
+    def _update_account_info_row(self, r, acc):
+        item = self.pos_table.item(r, 0)
+        if item is None:
+            raise RuntimeError("account info cell missing")
+        text = self._account_info_text(acc)
+        if item.text() != text:
+            item.setText(text)
+
+    def _fill_account_info_row(self, r, acc):
+        item = QTableWidgetItem(self._account_info_text(acc))
         item.setFlags(Qt.NoItemFlags)
         item.setForeground(QColor("#4da6ff"))
         item.setTextAlignment(Qt.AlignCenter | Qt.AlignVCenter)
@@ -5811,6 +6040,9 @@ class MainWindow(QMainWindow):
                 t_out = datetime.fromtimestamp(exit_.time, tz=timezone.utc).strftime("%H:%M:%S")
                 rows.append([entry.symbol, "多" if is_long else "空", f"{entry.volume}",
                              f"{entry.price}", f"{exit_.price}", f"{exit_.profit:.2f}", t_in, t_out])
+        sig = tuple(tuple(str(v) for v in row) for row in rows)
+        if sig == getattr(self, "_history_rows_sig", None):
+            return   # 内容没变：不重建整张成交表（原来每 250ms 清空重填一次）
         self.history_table.setRowCount(len(rows))
         for r, row in enumerate(rows):
             for c, val in enumerate(row):
@@ -5826,6 +6058,7 @@ class MainWindow(QMainWindow):
         wins = sum(1 for r in rows if float(r[5]) > 0)
         win_rate = (wins / n * 100) if n else 0
         self.history_summary.setText(f"今日已平 {n} 笔   总盈亏 {total:+.2f}   胜率 {win_rate:.1f}%")
+        self._history_rows_sig = sig
 
     # ---------- 价格预警 ----------
     def add_alert(self, symbol, price, above):
