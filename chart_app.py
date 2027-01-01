@@ -38,6 +38,7 @@ from mt5bridge import session
 from replay import PaperAccount, ReplayEngine
 
 POLL_MS = 100
+REPLAY_FRAME_MS = 33     # 回放界面刷新约 30fps；引擎推进仍按墙上时钟，帧率不影响倍速/时间进度
 STATUS_MS = 3000
 SERVER_OFFSET_MS = 2 * 3600 * 1000   # 服务器时区偏移（UTC+2）：time_msc 比真实 UTC 快 2 小时
 DEFAULT_VOLUME = 0.01                 # 执行手数
@@ -3522,10 +3523,7 @@ class ReplayChartWindow(QMdiSubWindow):
         self.plot.setLabel("bottom", "时间")
         self.plot.getPlotItem().showAxis("right")
         self.plot.getPlotItem().hideAxis("left")
-        try:
-            self.plot.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
-        except Exception:
-            pass
+        # 回放窗口每秒更新约 30 帧，保持默认的局部刷新（整视口重绘在回放里会明显拖慢；残影的几何失效 bug 已修）
         # 顶部左上角控制条（与正常窗口统一）：手数 + ×2 + /2 + 只做多/只做空
         container = QWidget()
         container_lay = QVBoxLayout(container)
@@ -4122,12 +4120,20 @@ class ReplayChartWindow(QMdiSubWindow):
         sig.append(("d", len(acc.deals)))
         return tuple(sig)
 
-    def refresh(self):
+    def refresh(self, view_time_ms=None):
         eng = self.engine
         if eng.n == 0:
             return
         idx = eng.idx
         current_x = (int(eng.times_msc[idx]) - SERVER_OFFSET_MS) / 1000.0
+        if view_time_ms is not None:
+            # 遮罩/光标按回放目标时间连续移动（30fps），不用等下一个 tick 才“跳一下”；
+            # 只影响显示位置，行情/成交/持仓一律仍是 eng.idx 已播出的 tick，不泄露未来。
+            try:
+                vt = min(max(int(view_time_ms), int(eng.times_msc[idx])), int(eng.times_msc[-1]))
+                current_x = (vt - SERVER_OFFSET_MS) / 1000.0
+            except Exception:
+                pass
         # 遮罩覆盖 [当前时刻, 结束]，随回放逐步揭开（曲线本身不再重画）
         self.mask.setRegion([current_x, float(self.full_x[-1])])
         self.cursor.setPos(current_x)
@@ -4361,6 +4367,7 @@ class MainWindow(QMainWindow):
         self.alert_timer.start(1000)
 
         self.replay_timer = QTimer(self)
+        self.replay_timer.setTimerType(Qt.PreciseTimer)   # Windows 默认 CoarseTimer 会把 33ms 取整到 ~47ms
         self.replay_timer.timeout.connect(self._replay_tick)
 
         # 检查更新：启动后自动查一次，之后每 10 分钟一次
@@ -6373,7 +6380,7 @@ class MainWindow(QMainWindow):
         self.replay_playing = True
         self.replay_btn.setText("暂停")
         self._reset_replay_anchor()
-        self.replay_timer.start(16)
+        self.replay_timer.start(REPLAY_FRAME_MS)
         self.statusBar().showMessage(f"开始回放 {symbol} {date_str}（{len(tm)} tick）· 已进入模拟模式", 5000)
 
     def pause_replay(self):
@@ -6390,7 +6397,7 @@ class MainWindow(QMainWindow):
             self.replay_playing = True
             self.replay_btn.setText("暂停")
             self._reset_replay_anchor()
-            self.replay_timer.start(16)
+            self.replay_timer.start(REPLAY_FRAME_MS)
 
     def stop_replay(self):
         self.pause_replay()
@@ -6445,15 +6452,16 @@ class MainWindow(QMainWindow):
             f"浮盈 {acc.floating(mid):+.2f}  持仓 {len(acc.positions)}"
         )
         if self.replay_chart is not None:
-            self.replay_chart.refresh()
+            self.replay_chart.refresh(view_time_ms=target)
         self._update_range_indicators()
-        self._update_equity_curve()
-        self._replay_panel_counter = getattr(self, "_replay_panel_counter", 0) + 1
-        if self._replay_panel_counter >= 15:   # 面板约 250ms 刷新一次（表格是汇总，无需 60 帧）
-            self._replay_panel_counter = 0
+        # 资金曲线/表格/持仓面板都不需要每帧刷新：约每 250ms 一次（_refresh_panels 内含 _update_equity_curve）
+        # 原来 equity 每帧重建+重绘（约 3ms/帧），是回放卡顿的主要来源之一
+        if now - getattr(self, "_replay_panel_ts", 0.0) >= 0.25:
+            self._replay_panel_ts = now
             self._refresh_panels()
         if eng.idx >= eng.n - 1:
             self.pause_replay()
+            self._refresh_panels()
 
     def _on_slider_pressed(self):
         if self.replay_playing:
