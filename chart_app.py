@@ -4176,6 +4176,7 @@ class ReplayChartWindow(PullBeMixin, QMdiSubWindow):
         self.plot.setContextMenuPolicy(Qt.CustomContextMenu)
         self.plot.customContextMenuRequested.connect(self._show_context_menu)
         self.pos_lines = []
+        self._pos_refs = []       # 每个可见持仓的 {ticket, entry_label}，用于逐帧更新浮盈文字
         self._axis_tags = []   # 右侧价格轴上的保本价彩色标签
         self.arrow_items = []
         self._marker_signature = None
@@ -4788,11 +4789,52 @@ class ReplayChartWindow(PullBeMixin, QMdiSubWindow):
             # 拖动标签过程中不重建（销毁被拖动的项会崩溃），松手后下一次 refresh 再重建
             self._marker_signature = sig
             self._rebuild_markers(acc)
+        # 浮盈每帧更新：结构没变时也只改入场线标签的文字/颜色（以前只在重建时写一次，会显得“木讷”）
+        self._update_position_profits(acc, mid)
         if self.density_cb.isChecked():
             self._refresh_density_bars()   # 活跃度也只画到当前回放位置
         if self.width_cb.isChecked():
             self._update_activity_curve()   # 线宽活跃度同样只到当前回放位置
         self.plot.setTitle(f"{eng.symbol} 回放  {idx + 1}/{eng.n} tick  价格 {mid:.2f}   买 {bid:.2f} / 卖 {ask:.2f}")
+
+    def _update_position_profits(self, acc, mid=None):
+        """回放持仓浮盈逐帧更新：只改入场线标签的文字/颜色，不重建线（和实盘快速路径一致）。"""
+        try:
+            refs = getattr(self, "_pos_refs", None) or []
+            if not refs:
+                return
+            if mid is None:
+                mid = float(self.engine.current_mid())
+            cs = float(acc.contract_size)
+            by_ticket = {int(r["ticket"]): r for r in refs}
+            show_long = self.long_only.isChecked()
+            show_short = self.short_only.isChecked()
+            for p in acc.positions:
+                if show_long and not show_short and not p.is_long:
+                    continue
+                if show_short and not show_long and p.is_long:
+                    continue
+                ref = by_ticket.get(int(p.ticket))
+                if ref is None:
+                    continue
+                lbl = ref.get("entry_label")
+                if lbl is None:
+                    continue
+                pnl = p.floating_profit(mid, cs)
+                txt = f"× {p.volume} {pnl:+.2f}"
+                try:
+                    txt_changed = lbl.toPlainText() != txt
+                except Exception:
+                    txt_changed = True
+                if txt_changed:
+                    lbl.setText(txt)
+                col = "#00e676" if pnl >= 0 else "#ff5252"
+                if getattr(lbl, "_pull_pnl_color", None) != col:
+                    lbl.setColor(QColor(col))
+                    lbl._pull_pnl_color = col
+                lbl.updatePosition()
+        except Exception:
+            pass
 
     def _rebuild_markers(self, acc):
         if getattr(self.plot.scene(), "dragItem", None) is not None:
@@ -4800,6 +4842,7 @@ class ReplayChartWindow(PullBeMixin, QMdiSubWindow):
         for l in self.pos_lines:
             _remove_plot_item(self.plot, l)
         self.pos_lines.clear()
+        self._pos_refs = []
         for tag, _val in getattr(self, "_axis_tags", ()):
             try:
                 tag.setParent(None)
@@ -4856,6 +4899,7 @@ class ReplayChartWindow(PullBeMixin, QMdiSubWindow):
             line.setZValue(2)
             self.plot.addItem(line, ignoreBounds=True)
             self.pos_lines.append(line)
+            self._pos_refs.append({"ticket": int(p.ticket), "entry_label": line.label})
             # 指向箭头：入场价 → 本单的 SL / TP（多单时区分归属，按持仓错开 x）
             if p.sl > 0 or p.tp > 0:
                 ar = PositionArrowItem(p.price_open, p.sl, p.tp, color,
