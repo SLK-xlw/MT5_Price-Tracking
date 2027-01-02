@@ -980,9 +980,12 @@ class DrawViewBox(pg.ViewBox):
     """支持矩形画图的 ViewBox：点按起点、拖动松手为终点，淡黄色半透明填充；按品种长期保存（不再按天清除）。"""
     RECT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chart_rects.json")
 
-    def __init__(self, *args, symbol=None, **kwargs):
+    def __init__(self, *args, symbol=None, persist=True, **kwargs):
         super().__init__(*args, **kwargs)
         self.symbol = symbol or "UNKNOWN"
+        # persist=False（模拟回放）：矩形只存在本次回放的内存里，不读也不写 chart_rects.json，
+        # 避免回放矩形混进实盘/独立图表，也避免回放之间互相泄露
+        self.persist = bool(persist)
         self.draw_mode = False
         self._rect_start = None
         self._rect_temp = None
@@ -992,7 +995,8 @@ class DrawViewBox(pg.ViewBox):
         self._dens_temp = None
         self.density_items = []
         self.on_density_drawn = None  # ChartWindow 设的回调：(xd0, xd1, y0, y1) → 计算并画密度
-        self.load_rects()
+        if self.persist:
+            self.load_rects()
         # 视野缩放/平移后，选中矩形的边中点手柄要跟着重新放到「可见部分的中点」
         self.sigRangeChanged.connect(self._on_view_range_changed_handles)
 
@@ -1036,6 +1040,8 @@ class DrawViewBox(pg.ViewBox):
             return {}
 
     def _save_rects(self):
+        if not getattr(self, "persist", True):
+            return
         data = self._merge_rects(self._read_rects_file())
         rects = []
         for r in self.rect_items:
@@ -1051,6 +1057,8 @@ class DrawViewBox(pg.ViewBox):
             pass
 
     def load_rects(self):
+        if not getattr(self, "persist", True):
+            return
         data = self._merge_rects(self._read_rects_file())
         for d in data.get(self.symbol, []):
             try:
@@ -1064,6 +1072,39 @@ class DrawViewBox(pg.ViewBox):
                 self.rect_items.append(r)
             except Exception:
                 pass
+
+    def clear_rects(self):
+        """清空本视图里画的所有矩形（含手柄、拖拽中的临时框）；回放结束/关闭时调用。"""
+        items = list(getattr(self, "rect_items", []) or [])
+        for r in items:
+            try:
+                r.setSelected(False)
+            except Exception:
+                pass
+            for h in list(getattr(r, "_handles", []) or []):
+                try:
+                    self.removeItem(h)
+                except Exception:
+                    pass
+            try:
+                r._handles = []
+            except Exception:
+                pass
+            try:
+                self.removeItem(r)
+            except Exception:
+                pass
+        self.rect_items = []
+        for attr in ("_rect_temp", "_dens_temp"):
+            it = getattr(self, attr, None)
+            if it is not None:
+                try:
+                    self.removeItem(it)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        self._rect_start = None
+        self._dens_start = None
 
     def set_draw_mode(self, enabled):
         self.draw_mode = enabled
@@ -3536,7 +3577,15 @@ class ChartWindow(QMdiSubWindow):
 class ReplayChartWindow(QMdiSubWindow):
     """回放图表：与正常图表同一套交互，高亮边框。"""
 
+    def clear_drawn_rects(self):
+        """回放结束/关闭：清掉回放期间画的所有矩形（只存内存，不写 chart_rects.json）。"""
+        try:
+            self.vb.clear_rects()
+        except Exception:
+            pass
+
     def closeEvent(self, ev):
+        self.clear_drawn_rects()
         cb = getattr(self, "on_close", None)
         self.on_close = None
         if cb is not None:
@@ -3594,7 +3643,8 @@ class ReplayChartWindow(QMdiSubWindow):
         self.setStyleSheet("QMdiSubWindow { border: 2px solid #ff9800; }")
         axis = DragZoomDateAxis(orientation="bottom", utcOffset=-2 * 3600)
         y_axis = DragZoomPriceAxis(orientation="right")
-        self.vb = DrawViewBox(symbol=engine.symbol)
+        # 回放专用：矩形只在内存里，不加载实盘矩形、也不写回 chart_rects.json
+        self.vb = DrawViewBox(symbol=engine.symbol, persist=False)
         self.plot = pg.PlotWidget(plotItem=pg.PlotItem(axisItems={"bottom": axis, "right": y_axis}, viewBox=self.vb))
         self.plot.showGrid(x=True, y=True, alpha=0.15)
         self.plot.setLabel("right", "价格")
@@ -6645,6 +6695,7 @@ class MainWindow(QMainWindow):
     def stop_replay(self):
         self.pause_replay()
         if self.replay_chart is not None:
+            self.replay_chart.clear_drawn_rects()   # 结束回放：清掉回放里画的矩形
             self.replay_chart.close()
             self.replay_chart = None
         self.replay_engine = None
@@ -6716,6 +6767,8 @@ class MainWindow(QMainWindow):
             self._refresh_panels()
         if eng.idx >= eng.n - 1:
             self.pause_replay()
+            if self.replay_chart is not None:
+                self.replay_chart.clear_drawn_rects()   # 回放播到结束：清掉本次回放画的矩形
             self._refresh_panels()
 
     def _on_slider_pressed(self):
