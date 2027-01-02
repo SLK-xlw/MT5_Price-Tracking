@@ -13,6 +13,7 @@ import json
 import csv
 import re
 import time
+import math
 import queue
 import subprocess
 import threading
@@ -1858,7 +1859,293 @@ def local_position_profit(p, tick, contract_size):
             return 0.0
 
 
-class ChartWindow(QMdiSubWindow):
+def pull_be_plan(longs, shorts, price, tp_points, meta, current):
+    """【限价拉保本】计算：返回计划 dict（ok=False 时 reason 说明原因）。
+
+    已有同方向持仓 N 手、加权均价 A；在鼠标价 P 挂同方向限价单，
+    新单止盈价 Q = P ± T（T = 顶部止盈点数 × point）。
+    求新单手数 m，使 (N*A + m*P)/(N+m) = Q，
+    即到 Q 时新单盈利正好抵消旧仓亏损（全组保本）：
+        m = N*(A - Q)/(Q - P)
+    手数按品种 volume_step 向上取整（不低于 volume_min，超过 volume_max 则不可用）。
+    """
+    out = {"ok": False, "reason": "", "is_long": None, "price": float(price),
+           "target": 0.0, "volume": 0.0, "raw_volume": 0.0, "count": 0,
+           "lots": 0.0, "avg": 0.0, "digits": 2, "step": 0.01}
+    try:
+        gd = meta.get("digits", 2) if meta else 2
+        digits = int(gd) if gd is not None else 2
+    except Exception:
+        digits = 2
+    out["digits"] = digits
+    try:
+        point = float(meta.get("point") or 0.0) if meta else 0.0
+        step = float(meta.get("step") or 0.01) if meta else 0.01
+        vmin = float(meta.get("vmin") or 0.01) if meta else 0.01
+        vmax = float(meta.get("vmax") or 100.0) if meta else 100.0
+    except Exception:
+        point, step, vmin, vmax = 0.0, 0.01, 0.01, 100.0
+    out["step"] = step
+    try:
+        tpp = int(tp_points)
+    except Exception:
+        tpp = 0
+    if tpp <= 0:
+        out["reason"] = "顶部止盈点数为 0，请先设置止盈"
+        return out
+    if point <= 0:
+        out["reason"] = "无法读取品种 point，暂不能计算"
+        return out
+    try:
+        current = float(current)
+    except Exception:
+        out["reason"] = "当前没有报价，暂不能计算"
+        return out
+    try:
+        p = round(float(price), digits)
+    except Exception:
+        out["reason"] = "价格无效"
+        return out
+    out["price"] = p
+    if abs(p - current) < 1e-12:
+        out["reason"] = "鼠标价需在现价上方或下方"
+        return out
+    is_long = p < current
+    out["is_long"] = is_long
+    entries = list(longs if is_long else shorts)
+    out["count"] = len(entries)
+    side = "多" if is_long else "空"
+    if len(entries) < 2:
+        out["reason"] = f"{side}方向持仓不足 2 单"
+        return out
+    n = sum(v for _, v in entries)
+    if n <= 0:
+        out["reason"] = f"{side}方向持仓手数无效"
+        return out
+    avg = sum(pr * v for pr, v in entries) / n
+    t = tpp * point
+    q = round(p + t, digits) if is_long else round(p - t, digits)
+    out.update({"target": q, "lots": n, "avg": avg})
+    # 新单止盈价必须越过旧均价（多单低于均价、空单高于均价），手数才会 > 0
+    if is_long:
+        th = round(avg - t, digits)
+        if p >= th:
+            out["reason"] = f"买入限价需低于 {th:.{digits}f}（均价 − 止盈点数）"
+            return out
+    else:
+        th = round(avg + t, digits)
+        if p <= th:
+            out["reason"] = f"卖出限价需高于 {th:.{digits}f}（均价 + 止盈点数）"
+            return out
+    denom = q - p
+    if abs(denom) < 1e-15:
+        out["reason"] = "止盈点数过小，无法计算"
+        return out
+    m_raw = n * (avg - q) / denom
+    if not (m_raw > 0) or not np.isfinite(m_raw):
+        out["reason"] = "当前价位无法拉到保本（所需手数 ≤ 0）"
+        return out
+    if step <= 0:
+        step = 0.01
+    try:
+        m_out = math.ceil(m_raw / step - 1e-9) * step
+        m_out = round(m_out, 8)
+    except Exception:
+        m_out = m_raw
+    if m_out < vmin:
+        m_out = vmin
+    if vmax > 0 and m_out > vmax + 1e-9:
+        out["reason"] = f"所需手数 {m_out:.2f} 超过品种上限 {vmax:g}"
+        return out
+    out["raw_volume"] = float(m_raw)
+    out["volume"] = float(m_out)
+    out["ok"] = True
+    return out
+
+
+class PullBeMixin:
+    """【限价拉保本】主图/回放窗口共用逻辑：按钮、Alt 鼠标预览、自动手数与下单。"""
+
+    def _make_pull_be_button(self, strip_lay):
+        btn = QPushButton("限价拉保本")
+        btn.setCheckable(True)
+        btn.setEnabled(False)
+        btn.setToolTip(
+            "限价拉保本：同方向持仓 ≥2 单才启用。\n"
+            "开启后按住 Alt 移动鼠标：按鼠标价 ± 顶部止盈点数预显示保本价，\n"
+            "并算出手数（新单止盈价 = 原持仓 + 新单的加权保本价）。\n"
+            "手数按品种最小步长向上取整；按住 Alt 再按 W/S 或右键限价挂单都会使用该手数。")
+        btn.toggled.connect(self._on_pull_be_toggled)
+        strip_lay.addWidget(btn)
+        self.pull_be_btn = btn
+        return btn
+
+    def _init_pull_be(self):
+        self._pull_be_cache = None
+        self._pull_be_plan = None
+        self._pull_be_line = pg.InfiniteLine(
+            angle=0, pos=0, movable=False,
+            pen=pg.mkPen("#ffb300", width=1, style=Qt.DashLine, dash=[4, 4]))
+        self._pull_be_line.setZValue(1.8)
+        self._pull_be_line.setVisible(False)
+        self.plot.addItem(self._pull_be_line, ignoreBounds=True)
+        self._pull_be_label = pg.TextItem("", color="#ffd54f", anchor=(1, 0.5),
+                                          fill=pg.mkBrush("#1a1a1a"))
+        self._pull_be_label.setZValue(1.9)
+        self._pull_be_label.setVisible(False)
+        self.plot.addItem(self._pull_be_label, ignoreBounds=True)
+        self._pull_be_timer = QTimer(self)
+        self._pull_be_timer.setInterval(40)   # 按住 Alt 时轮询鼠标位置；松开 Alt 自动隐藏预览
+        self._pull_be_timer.timeout.connect(self._pull_be_timer_tick)
+
+    def _pull_be_mode_on(self):
+        try:
+            return bool(self.pull_be_btn.isChecked())
+        except Exception:
+            return False
+
+    def _pull_be_alt_held(self):
+        try:
+            return bool(QApplication.keyboardModifiers() & Qt.AltModifier)
+        except Exception:
+            return False
+
+    def _pull_be_cursor_price(self):
+        """鼠标在图表绘图区内的价格；不在则 None。"""
+        try:
+            gpos = QCursor.pos()
+            vp = self.plot.viewport()
+            lp = vp.mapFromGlobal(gpos)
+            if not vp.rect().contains(lp):
+                return None
+            scene_pos = self.plot.mapToScene(lp)
+            return float(self.vb.mapSceneToView(scene_pos).y())
+        except Exception:
+            return None
+
+    def _on_pull_be_toggled(self, checked):
+        try:
+            if checked:
+                self._pull_be_timer.start()
+            else:
+                self._pull_be_timer.stop()
+                self._hide_pull_be_preview()
+        except Exception:
+            pass
+
+    def _hide_pull_be_preview(self):
+        self._pull_be_plan = None
+        for attr in ("_pull_be_line", "_pull_be_label"):
+            it = getattr(self, attr, None)
+            if it is not None:
+                try:
+                    it.setVisible(False)
+                except Exception:
+                    pass
+
+    def _pull_be_timer_tick(self):
+        if not self._pull_be_mode_on():
+            try:
+                self._pull_be_timer.stop()
+            except Exception:
+                pass
+            self._hide_pull_be_preview()
+            return
+        if not self._pull_be_alt_held():
+            self._hide_pull_be_preview()
+            return
+        price = self._pull_be_cursor_price()
+        if price is None:
+            self._hide_pull_be_preview()
+            return
+        self._update_pull_be_preview(price)
+
+    def _update_pull_be_preview(self, price):
+        if not self._pull_be_mode_on():
+            self._hide_pull_be_preview()
+            return
+        plan = self._pull_be_calc(price)
+        self._pull_be_plan = plan
+        try:
+            (x0, x1), _yr = self.vb.viewRange()
+        except Exception:
+            x0, x1 = 0.0, 1.0
+        gd = plan.get("digits", 2)
+        digits = int(gd) if gd is not None else 2
+        line = getattr(self, "_pull_be_line", None)
+        label = getattr(self, "_pull_be_label", None)
+        if line is None or label is None:
+            return
+        if plan.get("ok"):
+            q = float(plan["target"])
+            line.setPos(q)
+            line.setVisible(True)
+            label.setPos(x1, q)
+            label.setText(f"限价拉保本 · 手数 {plan['volume']:.2f} · 保本价 {q:.{digits}f}")
+        else:
+            line.setVisible(False)
+            label.setPos(x1, float(price))
+            label.setText(f"限价拉保本：{plan.get('reason', '无法计算')}")
+        label.setVisible(True)
+
+    def _update_pull_be_enabled(self):
+        """同方向持仓 ≥2 单才启用按钮；不足 2 单时自动退出模式并收起预览。"""
+        try:
+            longs, shorts = self._pull_be_entries(False)
+            enabled = len(longs) >= 2 or len(shorts) >= 2
+        except Exception:
+            enabled = False
+        btn = getattr(self, "pull_be_btn", None)
+        if btn is None:
+            return
+        try:
+            if not enabled and btn.isChecked():
+                btn.setChecked(False)
+            btn.setEnabled(bool(enabled))
+        except Exception:
+            pass
+        if not enabled:
+            self._hide_pull_be_preview()
+
+    def _pull_be_calc(self, price, fresh=False):
+        """计算拉保本计划；fresh=True 时重新读取持仓（下单前用，避免用旧缓存）。"""
+        try:
+            longs, shorts = self._pull_be_entries(bool(fresh))
+        except Exception:
+            longs, shorts = [], []
+        try:
+            meta = self._pull_be_meta()
+        except Exception:
+            meta = {}
+        try:
+            current = self._pull_be_current()
+        except Exception:
+            current = None
+        try:
+            tpp = int(self.tp_spin.value())
+        except Exception:
+            tpp = 0
+        return pull_be_plan(longs, shorts, price, tpp, meta, current)
+
+    def _pull_be_submit(self, plan):
+        """按拉保本计划挂限价单：volume/tp 用计划值，止损仍按顶部止损点数。"""
+        sl = 0.0
+        try:
+            is_long = bool(plan.get("is_long"))
+            dsl, _dtp = self._default_sltp_prices(is_long, ref_price=plan["price"])
+            sl = float(dsl or 0.0)
+            gd = plan.get("digits", 2)
+            digits = int(gd) if gd is not None else 2
+            if sl > 0:
+                sl = round(sl, digits)
+        except Exception:
+            sl = 0.0
+        self._submit_pending_order(plan["price"], is_buy=bool(plan.get("is_long")),
+                                   is_stop=False, volume=float(plan["volume"]),
+                                   sl=sl, tp=float(plan["target"]))
+
+
+class ChartWindow(PullBeMixin, QMdiSubWindow):
     """单个品种的纯价格路径子窗口（缩放/平移由 pyqtgraph 内置）。"""
 
     def moveEvent(self, ev):
@@ -2027,6 +2314,7 @@ class ChartWindow(QMdiSubWindow):
         self.tp_spin.setFixedWidth(78)
         self.tp_spin.setToolTip("默认止盈（点）；0 = 不设；按品种记忆")
         strip_lay.addWidget(self.tp_spin)
+        self._make_pull_be_button(strip_lay)   # 止盈右边：限价拉保本（同方向≥2单才启用）
         if sltp:
             self.sl_spin.setValue(int(sltp.get("sl", 0)))
             self.tp_spin.setValue(int(sltp.get("tp", 0)))
@@ -2105,6 +2393,7 @@ class ChartWindow(QMdiSubWindow):
         self.plot.setContextMenuPolicy(Qt.CustomContextMenu)
         self.plot.customContextMenuRequested.connect(self._show_context_menu)
 
+        self._init_pull_be()
         self.load_history()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
@@ -3089,6 +3378,11 @@ class ChartWindow(QMdiSubWindow):
             orders = self.trader.orders() or []
         except Exception:
             return
+        try:
+            self._pull_be_cache = self._split_pull_be_positions(positions)
+            self._update_pull_be_enabled()
+        except Exception:
+            pass
         show_long = self.long_only.isChecked()
         show_short = self.short_only.isChecked()
         # 结构签名：只有线/标签需要增删或改价时才重建；浮盈随 tick 变化走轻量更新
@@ -3520,10 +3814,62 @@ class ChartWindow(QMdiSubWindow):
             self._alerts_sig = None
             pass
 
-    def _submit_pending_order(self, price, is_buy, is_stop):
-        """右键挂单：限价/止损、买/卖由调用方按点击价相对现价决定。"""
-        vol = self._volume()
-        sl, tp = self._default_sltp_prices(bool(is_buy), ref_price=price)
+    def _split_pull_be_positions(self, positions):
+        longs, shorts = [], []
+        for p in positions or []:
+            try:
+                ent = (float(p.price_open), float(p.volume))
+            except Exception:
+                continue
+            try:
+                is_long = int(p.type) == 0
+            except Exception:
+                is_long = False
+            (longs if is_long else shorts).append(ent)
+        return (longs, shorts)
+
+    def _pull_be_entries(self, fresh=False):
+        if fresh or getattr(self, "_pull_be_cache", None) is None:
+            try:
+                self._pull_be_cache = self._split_pull_be_positions(self.trader.positions() or [])
+            except Exception:
+                if getattr(self, "_pull_be_cache", None) is None:
+                    self._pull_be_cache = ([], [])
+        return self._pull_be_cache
+
+    def _pull_be_meta(self):
+        d = {"point": 0.0, "digits": 2, "step": 0.01, "vmin": 0.01, "vmax": 100.0}
+        try:
+            si = self.manager.symbol_info(self.symbol)
+            if si is not None:
+                d["point"] = float(getattr(si, "point", 0.0) or 0.0)
+                gd = getattr(si, "digits", 2)
+                d["digits"] = int(gd) if gd is not None else 2
+                d["step"] = float(getattr(si, "volume_step", 0.01) or 0.01)
+                d["vmin"] = float(getattr(si, "volume_min", 0.01) or 0.01)
+                d["vmax"] = float(getattr(si, "volume_max", 100.0) or 100.0)
+        except Exception:
+            pass
+        return d
+
+    def _pull_be_current(self):
+        try:
+            tk = self.manager.current_tick(self.symbol)
+            if tk is not None:
+                return (float(tk.bid) + float(tk.ask)) / 2.0
+        except Exception:
+            pass
+        return None
+
+    def _submit_pending_order(self, price, is_buy, is_stop, volume=None, sl=None, tp=None):
+        """右键挂单：限价/止损、买/卖由调用方按点击价相对现价决定。
+        volume/sl/tp 为可选覆盖（限价拉保本 传计划值）；默认用顶部设置。"""
+        vol = self._volume() if volume is None else float(volume)
+        dsl, dtp = self._default_sltp_prices(bool(is_buy), ref_price=price)
+        if sl is None:
+            sl = dsl
+        if tp is None:
+            tp = dtp
         if is_stop:
             fn = self.trader.buy_stop if is_buy else self.trader.sell_stop
             comment = "ctx_buy_stop" if is_buy else "ctx_sell_stop"
@@ -3556,15 +3902,32 @@ class ChartWindow(QMdiSubWindow):
         current = (float(tk.bid) + float(tk.ask)) / 2.0 if tk else price
         above = price > current
         menu = QMenu(self.plot)
+        be_plan = self._pull_be_calc(price, fresh=True) if self._pull_be_mode_on() else None
         # 两个方向都给：相对方向是限价单（上方=卖出限价 / 下方=买入限价），
         # 另一方向是止损单（上方=买入止损 / 下方=卖出止损）。
-        act_limit = menu.addAction(f"挂单 {'卖出限价' if above else '买入限价'} @ {price:.2f}")
+        limit_label = f"挂单 {'卖出限价' if above else '买入限价'} @ {price:.2f}"
+        limit_ok = True
+        if be_plan is not None:
+            if be_plan.get("ok") and bool(be_plan.get("is_long")) == (not above):
+                limit_label += (f" · 拉保本 {be_plan['volume']:.2f}手"
+                                f"（保本价 {be_plan['target']:.{int(be_plan.get('digits', 2))}f}）")
+            else:
+                limit_ok = False
+                reason = be_plan.get("reason") or "该方向无法拉保本"
+                limit_label += f"（拉保本不可用：{reason}）"
+        act_limit = menu.addAction(limit_label)
+        if not limit_ok:
+            act_limit.setEnabled(False)
         act_stop = menu.addAction(f"挂单 {'买入止损' if above else '卖出止损'} @ {price:.2f}")
         menu.addSeparator()
         act_alert = menu.addAction(f"预警 {'上方' if above else '下方'} @ {price:.2f}")
         chosen = menu.exec(self.plot.viewport().mapToGlobal(pos))
         if chosen == act_limit:
-            self._submit_pending_order(price, is_buy=not above, is_stop=False)
+            if be_plan is not None:
+                if be_plan.get("ok"):
+                    self._pull_be_submit(be_plan)
+            else:
+                self._submit_pending_order(price, is_buy=not above, is_stop=False)
         elif chosen == act_stop:
             self._submit_pending_order(price, is_buy=above, is_stop=True)
         elif chosen == act_alert:
@@ -3574,7 +3937,7 @@ class ChartWindow(QMdiSubWindow):
                 self._msg(f"已设预警 {'上方' if above else '下方'} @ {price:.2f}")
 
 
-class ReplayChartWindow(QMdiSubWindow):
+class ReplayChartWindow(PullBeMixin, QMdiSubWindow):
     """回放图表：与正常图表同一套交互，高亮边框。"""
 
     def clear_drawn_rects(self):
@@ -3709,6 +4072,7 @@ class ReplayChartWindow(QMdiSubWindow):
         self.tp_spin.setFixedWidth(78)
         self.tp_spin.setToolTip("默认止盈（点）；0 = 不设；按品种记忆")
         strip_lay.addWidget(self.tp_spin)
+        self._make_pull_be_button(strip_lay)   # 止盈右边：限价拉保本（同方向≥2单才启用）
         if sltp:
             self.sl_spin.setValue(int(sltp.get("sl", 0)))
             self.tp_spin.setValue(int(sltp.get("tp", 0)))
@@ -3804,6 +4168,7 @@ class ReplayChartWindow(QMdiSubWindow):
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_arrow_range_changed)
         self.plot.getPlotItem().vb.sigRangeChanged.connect(self._on_replay_range_changed)
         self.plot.getPlotItem().vb.sigResized.connect(lambda *args: self._update_axis_tags())
+        self._init_pull_be()
         self.refresh()
         self._refresh_cal_marks()
 
@@ -4252,11 +4617,60 @@ class ReplayChartWindow(QMdiSubWindow):
         except Exception:
             pass
 
-    def _submit_pending_order(self, price, is_buy, is_stop):
-        """回放右键挂单：限价/止损、买/卖（在行情里同样记录成可回滚的模拟操作）。"""
+    def _split_pull_be_positions(self, positions):
+        longs, shorts = [], []
+        sym = self.engine.symbol
+        for p in positions or []:
+            try:
+                if getattr(p, "symbol", sym) != sym:
+                    continue
+                ent = (float(p.price_open), float(p.volume))
+            except Exception:
+                continue
+            (longs if getattr(p, "is_long", False) else shorts).append(ent)
+        return (longs, shorts)
+
+    def _pull_be_entries(self, fresh=False):
+        if fresh or getattr(self, "_pull_be_cache", None) is None:
+            try:
+                self._pull_be_cache = self._split_pull_be_positions(self.engine.account.positions)
+            except Exception:
+                if getattr(self, "_pull_be_cache", None) is None:
+                    self._pull_be_cache = ([], [])
+        return self._pull_be_cache
+
+    def _pull_be_meta(self):
+        d = {"point": 0.0, "digits": 2, "step": 0.01, "vmin": 0.01, "vmax": 100.0}
         try:
-            vol = self.volume_spin.value()
-            sl, tp = self._default_sltp_prices(bool(is_buy), price)
+            mw = getattr(self, "_mainwin", None)
+            si = mw.manager.symbol_info(self.engine.symbol) if mw is not None else None
+            if si is not None:
+                d["point"] = float(getattr(si, "point", 0.0) or 0.0)
+                gd = getattr(si, "digits", 2)
+                d["digits"] = int(gd) if gd is not None else 2
+                d["step"] = float(getattr(si, "volume_step", 0.01) or 0.01)
+                d["vmin"] = float(getattr(si, "volume_min", 0.01) or 0.01)
+                d["vmax"] = float(getattr(si, "volume_max", 100.0) or 100.0)
+        except Exception:
+            pass
+        return d
+
+    def _pull_be_current(self):
+        try:
+            return float(self.engine.current_mid())
+        except Exception:
+            return None
+
+    def _submit_pending_order(self, price, is_buy, is_stop, volume=None, sl=None, tp=None):
+        """回放右键挂单：限价/止损、买/卖（在行情里同样记录成可回滚的模拟操作）。
+        volume/sl/tp 为可选覆盖（限价拉保本 传计划值）；默认用顶部设置。"""
+        try:
+            vol = self.volume_spin.value() if volume is None else float(volume)
+            dsl, dtp = self._default_sltp_prices(bool(is_buy), price)
+            if sl is None:
+                sl = dsl
+            if tp is None:
+                tp = dtp
             if is_stop:
                 kind = "buy_stop" if is_buy else "sell_stop"
             else:
@@ -4277,12 +4691,29 @@ class ReplayChartWindow(QMdiSubWindow):
         current = self.engine.current_mid()
         above = price > current
         menu = QMenu(self.plot)
+        be_plan = self._pull_be_calc(price, fresh=True) if self._pull_be_mode_on() else None
         # 相对方向=限价单；另一个方向=止损单（这样两个方向都可在任意价位挂单）
-        act_limit = menu.addAction(f"挂单 {'卖出限价' if above else '买入限价'} @ {price:.2f}")
+        limit_label = f"挂单 {'卖出限价' if above else '买入限价'} @ {price:.2f}"
+        limit_ok = True
+        if be_plan is not None:
+            if be_plan.get("ok") and bool(be_plan.get("is_long")) == (not above):
+                limit_label += (f" · 拉保本 {be_plan['volume']:.2f}手"
+                                f"（保本价 {be_plan['target']:.{int(be_plan.get('digits', 2))}f}）")
+            else:
+                limit_ok = False
+                reason = be_plan.get("reason") or "该方向无法拉保本"
+                limit_label += f"（拉保本不可用：{reason}）"
+        act_limit = menu.addAction(limit_label)
+        if not limit_ok:
+            act_limit.setEnabled(False)
         act_stop = menu.addAction(f"挂单 {'买入止损' if above else '卖出止损'} @ {price:.2f}")
         chosen = menu.exec(self.plot.viewport().mapToGlobal(pos))
         if chosen == act_limit:
-            self._submit_pending_order(price, is_buy=not above, is_stop=False)
+            if be_plan is not None:
+                if be_plan.get("ok"):
+                    self._pull_be_submit(be_plan)
+            else:
+                self._submit_pending_order(price, is_buy=not above, is_stop=False)
         elif chosen == act_stop:
             self._submit_pending_order(price, is_buy=above, is_stop=True)
 
@@ -4319,6 +4750,11 @@ class ReplayChartWindow(QMdiSubWindow):
         self.bid_line.setPos(bid)
         self.ask_line.setPos(ask)
         acc = eng.account
+        try:
+            self._pull_be_cache = self._split_pull_be_positions(acc.positions)
+            self._update_pull_be_enabled()
+        except Exception:
+            pass
         sig = self._marker_sig(acc)
         if getattr(self.plot.scene(), "dragItem", None) is None and sig != self._marker_signature:
             # 拖动标签过程中不重建（销毁被拖动的项会崩溃），松手后下一次 refresh 再重建
@@ -5522,6 +5958,27 @@ class MainWindow(QMainWindow):
         cur = self._chart_current_price(chart)
         if cur is None:
             cur = price
+        mode_check = getattr(chart, "_pull_be_mode_on", None)
+        if callable(mode_check) and mode_check():
+            plan = chart._pull_be_calc(price, fresh=True)
+            if not plan.get("ok"):
+                self.statusBar().showMessage(f"限价拉保本：{plan.get('reason', '无法计算')}", 4000)
+                return
+            want_buy = bool(plan.get("is_long"))
+            if want_buy != bool(is_buy):
+                self.statusBar().showMessage(
+                    "限价拉保本：鼠标在现价下方请按 Alt+W 挂买入限价，上方请按 Alt+S 挂卖出限价",
+                    4000)
+                return
+            try:
+                chart._pull_be_submit(plan)
+            except Exception as e:
+                self.statusBar().showMessage(f"限价拉保本挂单失败：{e}", 4000)
+                return
+            self.statusBar().showMessage(
+                f"限价拉保本 {'买入' if want_buy else '卖出'}限价 {plan['volume']:.2f}手 @ "
+                f"{plan['price']:.2f}，保本价 {plan['target']:.2f}（到价全组保本）", 4000)
+            return
         is_stop = (price > cur) if is_buy else (price < cur)
         side = "买入" if is_buy else "卖出"
         kind = "止损" if is_stop else "限价"
