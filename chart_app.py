@@ -1915,8 +1915,8 @@ def pull_be_plan(longs, shorts, price, tp_points, meta, current):
     entries = list(longs if is_long else shorts)
     out["count"] = len(entries)
     side = "多" if is_long else "空"
-    if len(entries) < 2:
-        out["reason"] = f"{side}方向持仓不足 2 单"
+    if len(entries) < 1:
+        out["reason"] = f"{side}方向没有持仓"
         return out
     n = sum(v for _, v in entries)
     if n <= 0:
@@ -1970,11 +1970,12 @@ class PullBeMixin:
         btn = QPushButton("限价拉保本")
         btn.setCheckable(True)
         btn.setEnabled(False)
-        btn.setToolTip(
-            "限价拉保本：同方向持仓 ≥2 单才启用。\n"
-            "开启后按住 Alt 移动鼠标：按鼠标价 ± 顶部止盈点数预显示保本价，\n"
+        self._pull_be_tip = (
+            "限价拉保本：同方向持仓 ≥1 单即启用（没有持仓时禁用）。\n"
+            "开启后按钮显示 ✓ 并变绿；按住 Alt 移动鼠标：按鼠标价 ± 顶部止盈点数预显示保本价，\n"
             "并算出手数（新单止盈价 = 原持仓 + 新单的加权保本价）。\n"
             "手数按品种最小步长向上取整；按住 Alt 再按 W/S 或右键限价挂单都会使用该手数。")
+        btn.setToolTip(self._pull_be_tip)
         btn.toggled.connect(self._on_pull_be_toggled)
         strip_lay.addWidget(btn)
         self.pull_be_btn = btn
@@ -2024,12 +2025,39 @@ class PullBeMixin:
             return None
 
     def _on_pull_be_toggled(self, checked):
+        btn = getattr(self, "pull_be_btn", None)
+        if btn is not None:
+            try:
+                # 开启状态要明显：✓ + 绿色高亮（和「画矩形」一致）
+                btn.setText("✓ 限价拉保本" if checked else "限价拉保本")
+                if checked:
+                    btn.setStyleSheet(
+                        "QPushButton { background-color: #2e7d32; color: #ffffff; padding: 5px 14px; }"
+                        "QPushButton:hover { background-color: #388e3c; }")
+                    btn.setToolTip("限价拉保本已开启：按住 Alt 移动鼠标预览保本价/手数；"
+                                   "Alt+W(下方买入限价) / Alt+S(上方卖出限价) 或右键限价挂单；再点此按钮关闭。")
+                else:
+                    btn.setStyleSheet("")
+                    btn.setToolTip(getattr(self, "_pull_be_tip", "限价拉保本"))
+            except Exception:
+                pass
         try:
             if checked:
                 self._pull_be_timer.start()
             else:
                 self._pull_be_timer.stop()
                 self._hide_pull_be_preview()
+        except Exception:
+            pass
+        try:
+            mw = getattr(self, "_mainwin", None)
+            if mw is not None:
+                if checked:
+                    mw.statusBar().showMessage(
+                        "限价拉保本已开启：按住 Alt 移动鼠标预览保本价/手数；按 Alt+W（下方买入限价）"
+                        "或 Alt+S（上方卖出限价），也可右键限价挂单；再点按钮可关闭", 6000)
+                else:
+                    mw.statusBar().showMessage("限价拉保本已关闭（恢复普通挂单）", 3000)
         except Exception:
             pass
 
@@ -2089,10 +2117,10 @@ class PullBeMixin:
         label.setVisible(True)
 
     def _update_pull_be_enabled(self):
-        """同方向持仓 ≥2 单才启用按钮；不足 2 单时自动退出模式并收起预览。"""
+        """同方向持仓 ≥1 单即可启用按钮；没有同方向持仓时自动退出模式并收起预览。"""
         try:
             longs, shorts = self._pull_be_entries(False)
-            enabled = len(longs) >= 2 or len(shorts) >= 2
+            enabled = len(longs) >= 1 or len(shorts) >= 1
         except Exception:
             enabled = False
         btn = getattr(self, "pull_be_btn", None)
@@ -2314,7 +2342,7 @@ class ChartWindow(PullBeMixin, QMdiSubWindow):
         self.tp_spin.setFixedWidth(78)
         self.tp_spin.setToolTip("默认止盈（点）；0 = 不设；按品种记忆")
         strip_lay.addWidget(self.tp_spin)
-        self._make_pull_be_button(strip_lay)   # 止盈右边：限价拉保本（同方向≥2单才启用）
+        self._make_pull_be_button(strip_lay)   # 止盈右边：限价拉保本（同方向≥1单即可启用）
         if sltp:
             self.sl_spin.setValue(int(sltp.get("sl", 0)))
             self.tp_spin.setValue(int(sltp.get("tp", 0)))
@@ -4072,7 +4100,7 @@ class ReplayChartWindow(PullBeMixin, QMdiSubWindow):
         self.tp_spin.setFixedWidth(78)
         self.tp_spin.setToolTip("默认止盈（点）；0 = 不设；按品种记忆")
         strip_lay.addWidget(self.tp_spin)
-        self._make_pull_be_button(strip_lay)   # 止盈右边：限价拉保本（同方向≥2单才启用）
+        self._make_pull_be_button(strip_lay)   # 止盈右边：限价拉保本（同方向≥1单即可启用）
         if sltp:
             self.sl_spin.setValue(int(sltp.get("sl", 0)))
             self.tp_spin.setValue(int(sltp.get("tp", 0)))
